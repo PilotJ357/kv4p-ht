@@ -304,9 +304,12 @@ struct APRSParseTests {
 
 // MARK: - RX pipeline / persistence
 
+// APRSPersistence uses a main-queue Core Data context. The test target has no
+// default actor isolation, so without this the tests run on a background thread.
+@MainActor
 struct APRSPipelineTests {
 
-    // Tests run in parallel; isolate each controller's UserDefaults so the
+    // Tests share a process; isolate each controller's UserDefaults so the
     // legacy-migration blob can't leak between tests via .standard.
     private func freshDefaults() -> UserDefaults {
         UserDefaults(suiteName: "test-" + UUID().uuidString)!
