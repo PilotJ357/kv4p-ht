@@ -21,7 +21,15 @@ final class APRSPersistence {
     static let entryEntity = "Entry"
 
     private let container: NSPersistentContainer
-    private var context: NSManagedObjectContext { container.viewContext }
+
+    // Main thread only. viewContext also processes pending changes from the main
+    // run loop, so using it on another thread races that and corrupts its change
+    // sets (an intermittent "attempt to insert nil" in save()). Assert here, on
+    // every access, so a stray caller fails every time in debug builds.
+    private var context: NSManagedObjectContext {
+        MainActor.assertIsolated("APRSPersistence must be used on the main thread")
+        return container.viewContext
+    }
 
     init(inMemory: Bool = false) {
         container = NSPersistentContainer(name: "APRS", managedObjectModel: Self.makeModel())
