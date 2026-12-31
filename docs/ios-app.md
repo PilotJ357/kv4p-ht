@@ -4,9 +4,13 @@
 **Goal:** Native SwiftUI client for the KV4P-HT over BLE — voice RX/TX, APRS, memories — replacing the need for the Android/USB path on iPhone.
 **Status:** Core voice path working. Background audio + PTT-only mic indicator implemented 2026-06-09; both need on-device verification. Full APRS (RX parse + message TX/ack + position beacon + map pins + settings) implemented 2026-06-09; needs on-air verification.
 
-The firmware this app talks to is **dkaukov's fork, branch `feature/ble`**
-(https://github.com/dkaukov/kv4p-ht/tree/feature/ble), *not* this repo's
-`microcontroller-src/`. Always check that fork for protocol ground truth.
+The app needs **official kv4p HT firmware 19 or newer** (release 2.1.0.1, see
+https://github.com/VanceVagell/kv4p-ht). It disconnects from anything older and
+says how to update (`MIN_FIRMWARE_VERSION`). This repo's `microcontroller-src/`
+may lag behind; check upstream for protocol ground truth.
+
+Release tag v2.1.0.1 and later upstream `main` **both report 19** but tune
+differently, so the app must handle both; see "Radio state sync".
 
 ---
 
@@ -20,18 +24,45 @@ The firmware this app talks to is **dkaukov's fork, branch `feature/ble`**
 | `RadioStore.swift` | `@Observable` app state: frequency, squelch, PTT, memories, APRS settings, scene-phase hooks. |
 | `AX25.swift` | AX.25 UI-frame codec: callsign encode/decode, frame encode/decode (no FCS — firmware appends it). |
 | `APRS.swift` | APRS payload parse/build by DTI: position (compressed + uncompressed), message/ack, object, weather. |
-| `APRSController.swift` | `@Observable` APRS state: `APRSEntry` model, persistence (UserDefaults JSON), RX dedupe, auto-ack, message TX, position beacon (incl. frequency-switch beacon). |
+| `APRSController.swift` | `@Observable` APRS state: `APRSEntry` model, persistence (UserDefaults JSON), RX dedupe, auto-ack, message TX, position beacon (optionally on its own frequency). |
 | `ContentView.swift` / `VoiceView` / `APRSView` / `MapView` / `MemoriesView` / `MoreView` | SwiftUI UI, custom tab bar. |
 | `SpeechManager.swift` | Live-caption speech recognition fed from decoded RX samples. |
 | `LocationManager.swift` | CoreLocation + MapKit reverse geocoding (locality for memory groups). |
 
-### Protocol facts (must match dkaukov `feature/ble` firmware)
+### Protocol facts (firmware 19)
 
 - BLE GATT: custom service `00000001-ba2a-46c9-ae49-01b0961f68bb`, TX char `...0003` (notify, radio→phone), RX char `...0002` (write-without-response, phone→radio).
 - KISS framing over GATT; vendor frames carry 4-byte prefix + protocol version + command byte.
 - Audio command **0x0C** both directions (FreeDV 2400B: **0x0E**). DesiredState is **0x0D**.
 - Audio codec: **IMA ADPCM (WAV layout), 249 samples / 128 bytes per frame, 16 kHz wire rate** (firmware hardware stays 48 kHz internally).
 - ESP32 streams RX audio only after a DesiredState with `RX_AUDIO_OPEN`.
+- HELLO ends with a length-prefixed device name (`kv4p-vhf-XXXXXX`).
+- **0x11** is a saved crash report, sent after every HELLO until the radio is
+  power-cycled. Shown in More → Device & Firmware.
+- Any KISS traffic over USB turns the radio's BLE off until a power cycle.
+
+### Radio state sync
+
+`RadioModuleController` compares each status frame with the last DesiredState
+it sent. The channel shown, and the one PTT and packets use, is always the
+*desired* one.
+
+| Status frame | Meaning | App does |
+|---|---|---|
+| sequence behind, no error | tuning (v2.1.0.1 never reports this) | waits; resends after 2 s in case the frame was lost |
+| sequence behind, error | module refused the channel; firmware doesn't retry | resends 3 times, then restores the last good channel and says so |
+| sequence equal or ahead, content differs | the radio changed something itself | follows the radio; never re-requests PTT |
+| sequence equal, error | a packet's own channel failed | sends a fresh sequence to clear it |
+
+- PTT only sets the PTT flag. It never resends the channel.
+- ON AIR shows once the radio reports TX for that PTT; before that, WAIT.
+- Firmware unkeys by itself after about 1.6 s without audio, and at 200 s.
+- Squelch and bandwidth changes wait for unkey: they retune the module, which
+  drops the carrier.
+- v2.1.0.1 retries a refused channel forever, so out-of-range tunes are never sent.
+- If HELLO says the radio module wasn't found, no DesiredState or packet is sent.
+
+`FirmwareSyncTests.swift` runs the controller against a fake of both builds.
 
 ### RX audio path
 
@@ -44,7 +75,8 @@ connected (delivery gaps can reach ~1 s).
 ### TX audio path (PTT)
 
 `inputNode` tap → linear resample to 16 kHz → accumulate 249-sample frames →
-ADPCM encode → vendor frame 0x0C → GATT write. Tap is installed only while PTT
+ADPCM encode → up to 3 blocks per vendor frame 0x0C, as the link's write size
+allows (`TxAudioBatcher`) → GATT write. Tap is installed only while PTT
 is held (see mic indicator section).
 
 ### FreeDV 2400B digital voice
@@ -66,7 +98,7 @@ vendor command **0x0E** (both directions). This matches Android's implementation
   - squelches on decoded frames
   - reports an SNR-derived value in the RSSI field
 - **TX:** 16 kHz mic samples → 2:1 pair-average → `Codec2TxFramer` → 0x0E.
-  - Frames must keep flowing while PTT is held (firmware TX watchdog is about 778 ms).
+  - Frames must keep flowing while PTT is held (firmware TX watchdog is about 1.6 s).
   - A partial frame is dropped on PTT release.
 - **RX:** 0x0E → `Codec2RxDecoder` (×2 sample duplication to 16 kHz) → same
   ring buffer / jitter gate as ADPCM.
@@ -192,9 +224,9 @@ extras): digipeat, MIC-E decode.
 
 **Architecture:** the firmware is a full AFSK 1200-baud (Bell 202) modem — the
 host does zero DSP. Host sends a raw AX.25 UI-frame (without FCS, firmware's
-AfskModulator appends it) as a KISS DATA frame (cmd 0x00). Firmware self-keys
-PTT (`handleAx25Data`, gated only on `HOST_STATE_TX_ALLOWED`), modulates,
-transmits, un-keys, and returns to RX. RX direction: firmware demodulates and
+AfskModulator appends it) with the channel to send it on (vendor command 0x0F),
+or as a KISS DATA frame (cmd 0x00) when the current channel is a repeater split.
+Firmware self-keys PTT, modulates, transmits, un-keys, and returns to RX. RX direction: firmware demodulates and
 sends decoded AX.25 bytes back as KISS DATA, which `BLEManager` now forwards
 via `onAx25Frame` instead of dropping.
 
@@ -216,14 +248,12 @@ via `onAx25Frame` instead of dropping.
   sanitizes `| ~ {`, defaults empty "to" to `BLN1CQ`, persists a wrapping
   message-number counter (max 99999). `sendPositionBeacon()` builds a
   compressed-position payload from `LocationManager`, with optional 0.01°
-  rounding (`aprsPositionApprox`) and an optional frequency-switch beacon
-  (tune to 144.390, send, wait, restore — mirrors Android's
-  `performPositionBeacon`). Beacon timer driven by `aprsBeaconEnabled` /
+  rounding (`aprsPositionApprox`). A fixed beacon frequency travels with the
+  packet, so the app never retunes for it. Beacon timer driven by `aprsBeaconEnabled` /
   `aprsBeaconIntervalMin`, paused during scan.
-- **TX gating** — every AX.25 send is preceded by a fresh
-  `DesiredState(txAllowed: true)`, since the post-HELLO auto-state sends
-  `txAllowed: false` and scan can also clear it. No PTT / mic involved —
-  firmware handles PTT itself.
+- **TX gating** — `RadioModuleController.ax25Route` decides where a packet may
+  go. For 0x0F packets it is the only band check there is: firmware 19 sends
+  them without looking at `TX_ALLOWED`. No PTT / mic involved.
 - **Settings** (RadioStore, persisted UserDefaults `aprsSettings`):
   `aprsSymbol` (default `[`/table `/`), `aprsBeaconEnabled`,
   `aprsBeaconIntervalMin` (default 15), `aprsBeaconFrequency`
@@ -241,7 +271,7 @@ via `onAx25Frame` instead of dropping.
 
 Needs on-air verification at 144.390 MHz: RX decode + map pins, beacon visible
 on aprs.fi via igate, message+ack round trip with a second station,
-frequency-switch beacon restores original frequency, voice PTT unaffected.
+fixed-frequency beacon leaves the tuned channel alone, voice PTT unaffected.
 
 ---
 

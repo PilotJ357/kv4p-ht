@@ -7,9 +7,8 @@ Architecture, protocol details, the background-audio and mic-indicator designs,
 and the on-device verification checklist live in
 [docs/ios-app.md](../docs/ios-app.md).
 
-Note: this app targets the firmware from
-[dkaukov/kv4p-ht `feature/ble`](https://github.com/dkaukov/kv4p-ht/tree/feature/ble),
-not this repo's `microcontroller-src/`.
+The app needs official kv4p HT firmware 19 (release 2.1.0.1) or newer. Update a
+radio over USB at [kv4p.com](https://kv4p.com/firmware.html).
 
 ## Dependencies
 

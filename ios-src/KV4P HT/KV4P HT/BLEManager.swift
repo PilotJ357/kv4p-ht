@@ -10,10 +10,16 @@ enum BLEState {
     case idle, scanning, connecting, connected, ready
 }
 
+/// A radio turned away for running firmware older than MIN_FIRMWARE_VERSION.
+struct OutdatedRadio: Equatable {
+    var name: String
+    var firmwareVersion: Int
+}
+
 struct DiscoveredDevice: Identifiable {
     let id: UUID
     let peripheral: CBPeripheral
-    let name: String
+    var name: String
     var rssi: Int
 }
 
@@ -23,6 +29,13 @@ class BLEManager: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
     var discoveredDevices: [DiscoveredDevice] = []
     var hello: HelloFrame?
     var deviceState: DeviceStateFrame?
+    /// Name of the radio being linked: advertised first, then from HELLO.
+    var radioName: String?
+    /// Set when the last radio was turned away; cleared by the next attempt.
+    var outdatedRadio: OutdatedRadio?
+    /// Crash summary the radio saved before its last restart. Firmware sends
+    /// it after every HELLO until the radio is power-cycled.
+    var crashReport: String?
     @ObservationIgnored var audioFrameCount: Int = 0
     var logEntries: [String] = []
     var bleUnavailable = false
@@ -37,9 +50,11 @@ class BLEManager: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
     // Called on bleQueue after HELLO seeding + transport ready, so the app can
     // re-apply user-level desired state (e.g. squelch) on each (re)connect.
     @ObservationIgnored var onTransportReady: (() -> Void)?
-    // Fired (on main) after each device-state frame is applied, so the host can
-    // re-evaluate the RSSI-based software squelch.
-    @ObservationIgnored var onDeviceState: ((DeviceStateFrame) -> Void)?
+    // Fired (on main) after each device-state frame is applied, with whatever
+    // the controller found in it.
+    @ObservationIgnored var onDeviceState: ((DeviceStateFrame, [RadioModuleController.Event]) -> Void)?
+    // Fired on main when a ready link (or the demo) ends.
+    @ObservationIgnored var onLinkLost: (() -> Void)?
     // Fired on main when demo mode starts (true) — before any demo frame is
     // delivered — and ends (false), after the last one.
     @ObservationIgnored var onDemoSessionChanged: ((Bool) -> Void)?
@@ -80,20 +95,32 @@ class BLEManager: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
     @ObservationIgnored private var helloReceived = false
     @ObservationIgnored private var resubscribeAttempted = false
     @ObservationIgnored private var setupToken = 0
+    // Confined to bleQueue. See canWriteNow().
+    @ObservationIgnored private var hasWritten = false
+    @ObservationIgnored private var writePollArmed = false
+    @ObservationIgnored private var stallToken = 0
+    @ObservationIgnored private var stallWatchArmed = false
+    @ObservationIgnored private var quietToken = 0
 
     init(radio: RadioModuleController) {
         self.radio = radio
         super.init()
-        gate.onSend = { [weak self] frame in self?.writeRaw(frame) }
+        gate.onSend = { [weak self] chunk in self?.writeChunk(chunk) }
+        gate.canSend = { [weak self] in self?.canWriteNow() ?? true }
+        gate.chunkSize = { [weak self] in
+            self?.peripheral?.maximumWriteValueLength(for: .withoutResponse) ?? .max
+        }
         central = CBCentralManager(delegate: self, queue: bleQueue)
         audioAvailable = audio.isAvailable  // nonisolated — no await needed
     }
 
     func startScan() {
-        guard central.state == .poweredOn else { return }
+        // Scanning over a live link would show it as disconnected for good.
+        guard central.state == .poweredOn, bleState == .idle || bleState == .scanning else { return }
         onMain {
             self.discoveredDevices = []
             self.scanRSSI = [:]
+            self.outdatedRadio = nil
             self.bleState = .scanning
         }
         central.scanForPeripherals(withServices: [BLE_KISS_SERVICE_UUID],
@@ -108,7 +135,11 @@ class BLEManager: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
 
     func connect(_ device: DiscoveredDevice) {
         stopScan()
-        onMain { self.bleState = .connecting }
+        onMain {
+            self.outdatedRadio = nil
+            self.radioName = device.name
+            self.bleState = .connecting
+        }
         bleQueue.async { [weak self] in
             guard let self else { return }
             // Drop a pending auto-reconnect to a different radio; its
@@ -130,7 +161,16 @@ class BLEManager: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
         bleQueue.async { [weak self] in
             guard let self else { return }
             self.userInitiatedDisconnect = true
-            if let p = self.peripheral { self.central.cancelPeripheralConnection(p) }
+            guard let p = self.peripheral else { return }  // see didDisconnect
+            // A connect that never completed gets no didDisconnect.
+            let pending = p.state != .connected && p.state != .disconnecting
+            self.central.cancelPeripheralConnection(p)
+            if pending {
+                self.peripheral = nil
+                self.userInitiatedDisconnect = false
+                self.onMain { self.bleState = .idle }
+                self.log("Connect cancelled")
+            }
         }
     }
 
@@ -144,6 +184,9 @@ class BLEManager: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
         let center = demoLocationProvider?() ?? DemoRadio.defaultCenter
         stopScan()
         isDemo = true
+        outdatedRadio = nil
+        crashReport = nil
+        radioName = nil
         onDemoSessionChanged?(true)
         bleState = .connecting
         bleQueue.async { [weak self] in
@@ -176,6 +219,7 @@ class BLEManager: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
                 self.bleState = .idle
                 self.hello = nil
                 self.deviceState = nil
+                self.onLinkLost?()
             }
         }
     }
@@ -195,7 +239,10 @@ class BLEManager: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
                 demo.apply(state)
             } else {
                 let frame = buildKv4pVendorFrame(command: 0x0D, payload: state.encoded())
+                // Speech still queued would only delay the unkey.
+                if (state.flags & HOST_STATE_PTT_REQUESTED) == 0 { self.gate.dropAudio() }
                 self.gate.submit(frame)
+                self.watchForStall()
             }
             let ptt = (state.flags & HOST_STATE_PTT_REQUESTED) != 0
             if self.demo == nil && ptt != self.transmitting {
@@ -212,29 +259,47 @@ class BLEManager: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
     }
 
     // Sends raw AX.25 bytes (no FCS) for the firmware's AFSK modem to
-    // transmit. Firmware keys/unkeys PTT itself, and drops the frame unless
-    // TX_ALLOWED (band-plan derived, see RadioModuleController) is set.
-    // With `simplexFrequency`, the frame carries its own channel (simplex,
-    // no tone, desired bandwidth) and firmware transmits it only there.
-    func sendAx25Frame(_ ax25: Data, simplexFrequency: Float? = nil) {
-        let frame = simplexFrequency.map {
-            buildAx25TxOverrideFrame(ax25, freqTx: $0, bw: radio.desiredBandwidth, ctcssTx: 0)
-        } ?? buildKissDataFrame(ax25)
+    // transmit; firmware keys and unkeys PTT itself. With `simplexFrequency`
+    // the packet goes out simplex on that channel, else on the current one.
+    // Returns false, sending nothing, where the controller refuses the channel.
+    @discardableResult
+    func sendAx25Frame(_ ax25: Data, simplexFrequency: Float? = nil) -> Bool {
+        guard let route = radio.ax25Route(simplexFrequency: simplexFrequency) else { return false }
+        let frame = switch route {
+        case .onChannel(let freq, let bw, let tone):
+            buildAx25TxOverrideFrame(ax25, freqTx: freq, bw: bw, ctcssTx: tone)
+        case .current:
+            buildKissDataFrame(ax25)
+        }
         bleQueue.async { [weak self] in
             guard let self else { return }
-            if let demo = self.demo { demo.receiveAx25(ax25) } else { self.gate.submit(frame) }
+            if let demo = self.demo {
+                demo.receiveAx25(ax25)
+            } else {
+                self.gate.submit(frame)
+                self.watchForStall()
+            }
         }
         log("→ AX.25 \(ax25.count)B")
+        return true
     }
 
     @ObservationIgnored private var txAudioFrameCount = 0
 
-    private func sendTxAudio(_ adpcmFrame: Data) {
-        let frame = buildKv4pVendorFrame(command: 0x0C, payload: adpcmFrame)
-        gate.submit(frame)
+    @ObservationIgnored private var txBatcher = TxAudioBatcher()
+
+    private func sendTxAudio(_ adpcmBlock: Data) {
+        let writeLength = peripheral?.maximumWriteValueLength(for: .withoutResponse) ?? 0
+        guard let payload = txBatcher.add(
+            adpcmBlock, blocks: TxAudioBatcher.blocks(forWriteLength: writeLength)) else { return }
+        let frame = buildKv4pVendorFrame(command: 0x0C, payload: payload)
+        // 249 samples per ADPCM block at 16 kHz.
+        let blocks = payload.count / TxAudioBatcher.blockSize
+        gate.submitAudio(frame, duration: Double(blocks) * 249 / 16_000)
+        watchForStall()
         txAudioFrameCount += 1
         if txAudioFrameCount % 25 == 1 {
-            print("[BLE] TX audio #\(txAudioFrameCount) payload=\(adpcmFrame.count)B wire=\(frame.count)B periph=\(peripheral != nil) rxChar=\(rxChar != nil)")
+            print("[BLE] TX audio #\(txAudioFrameCount) payload=\(payload.count)B wire=\(frame.count)B periph=\(peripheral != nil) rxChar=\(rxChar != nil)")
         }
     }
 
@@ -242,20 +307,36 @@ class BLEManager: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
     // accepts these in TX with HOST_STATE_FREEDV_2400B set, and drops 0x0C
     // ADPCM while the flag is on.
     private func sendTxDigital(_ codec2Frame: Data) {
-        gate.submit(buildKv4pVendorFrame(command: 0x0E, payload: codec2Frame))
+        gate.submitAudio(buildKv4pVendorFrame(command: 0x0E, payload: codec2Frame), duration: 0.04)
+        watchForStall()
         txAudioFrameCount += 1
+    }
+
+    // Audio start/stop steps run strictly in order. As separate tasks, a quick
+    // PTT tap could run its stop before its start and leave the mic on.
+    @ObservationIgnored private var audioWork: Task<Void, Never>?
+
+    private func enqueueAudioWork(_ work: @escaping () async -> Void) {
+        let previous = audioWork
+        audioWork = Task {
+            await previous?.value
+            await work()
+        }
     }
 
     private func startTransmitting(digital: Bool) {
         guard !transmitting else { return }
         transmitting = true
         txAudioFrameCount = 0
-        Task { [weak self] in
+        txBatcher.reset()
+        enqueueAudioWork { [weak self] in
             guard let self else { return }
             await self.audio.stopMicCapture()
             await self.audio.startMicCapture(codec2: digital) { [weak self] frame in
                 guard let self else { return }
                 self.bleQueue.async {
+                    // Captured before the unkey, delivered after it.
+                    guard self.transmitting else { return }
                     if digital { self.sendTxDigital(frame) } else { self.sendTxAudio(frame) }
                 }
             }
@@ -267,7 +348,7 @@ class BLEManager: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
         guard transmitting else { print("[BLE] stopTransmitting: already stopped"); return }
         transmitting = false
         print("[BLE] stopTransmitting: firing stopMicCapture task")
-        Task { [weak self] in
+        enqueueAudioWork { [weak self] in
             guard let self else { print("[BLE] stopTransmitting: self deallocated"); return }
             print("[BLE] stopTransmitting: awaiting stopMicCapture")
             await self.audio.stopMicCapture()
@@ -300,7 +381,10 @@ class BLEManager: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
 
     func centralManager(_ central: CBCentralManager, didDiscover peripheral: CBPeripheral,
                         advertisementData: [String: Any], rssi RSSI: NSNumber) {
-        let name = peripheral.name ?? "KV4P-HT"
+        // The advertised name tells radios apart; peripheral.name can be a
+        // stale cached one.
+        let name = advertisementData[CBAdvertisementDataLocalNameKey] as? String
+            ?? peripheral.name ?? "KV4P-HT"
         let rssi = RSSI.intValue
         guard rssi != 127 else { return }  // 127 = RSSI unavailable
         onMain {
@@ -312,6 +396,7 @@ class BLEManager: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
             var filter = self.scanRSSI[id] ?? (average: Double(rssi), shownAt: .distantPast)
             filter.average += 0.25 * (Double(rssi) - filter.average)
             if let idx = self.discoveredDevices.firstIndex(where: { $0.id == id }) {
+                if self.discoveredDevices[idx].name != name { self.discoveredDevices[idx].name = name }
                 if now.timeIntervalSince(filter.shownAt) >= 1 {
                     self.discoveredDevices[idx].rssi = Int(filter.average.rounded())
                     filter.shownAt = now
@@ -329,6 +414,7 @@ class BLEManager: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
         onMain { self.bleState = .connected }
         helloReceived = false
         resubscribeAttempted = false
+        hasWritten = false
         log("Connected — discovering services")
         // Firmware drops unsubscribed clients at 10s; don't wait longer.
         armSetupWatchdog(after: 10) { [weak self] in
@@ -339,6 +425,8 @@ class BLEManager: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
 
     func centralManager(_ central: CBCentralManager,
                         didFailToConnect peripheral: CBPeripheral, error: Error?) {
+        guard peripheral.identifier == self.peripheral?.identifier else { return }
+        self.peripheral = nil
         onMain { self.bleState = .idle }
         log("Connect failed: \(error?.localizedDescription ?? "unknown")")
     }
@@ -351,6 +439,7 @@ class BLEManager: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
             return
         }
         let shouldReconnect = !userInitiatedDisconnect
+        let wasReady = helloReceived
         userInitiatedDisconnect = false
         setupToken &+= 1
         helloReceived = false
@@ -359,6 +448,7 @@ class BLEManager: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
             self.hello = nil
             self.deviceState = nil
             self.audioPlaying = false
+            if wasReady { self.onLinkLost?() }
         }
         self.peripheral = nil
         txChar = nil
@@ -368,10 +458,10 @@ class BLEManager: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
         parser.reset()
         radio.detachTransport()
         gate.reset()
-        Task { [weak self] in
+        cancelStallWatch()
+        enqueueAudioWork { [weak self] in
             guard let self else { return }
-            // stop() must finish before a reconnect's audio.start() —
-            // serialize through the actor, then queue the reconnect.
+            // stop() must finish before a reconnect's audio.start().
             await self.audio.stop()
             guard shouldReconnect else { return }
             self.bleQueue.async {
@@ -495,6 +585,11 @@ class BLEManager: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
         }
     }
 
+    func peripheralIsReady(toSendWriteWithoutResponse peripheral: CBPeripheral) {
+        guard peripheral === self.peripheral else { return }
+        gate.resume()
+    }
+
     // MARK: – Private
 
     private func handleVendorFrame(_ payload: Data) {
@@ -513,7 +608,9 @@ class BLEManager: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
 
         switch command {
         case 0x06:
-            if let h = parseHello(Data(body)) {
+            if let version = parseHelloVersion(Data(body)), version < MIN_FIRMWARE_VERSION {
+                rejectOutdatedRadio(version: Int(version))
+            } else if let h = parseHello(Data(body)) {
                 gate.setWindow(Int(h.windowSize))
                 applyHello(h)
             }
@@ -537,11 +634,19 @@ class BLEManager: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
             audio.feedCodec2Frame(Data(body))
         case 0x09:
             if let size = parseWindowUpdate(Data(body)) {
+                cancelStallWatch()
                 gate.enlargeWindow(by: Int(size))
+                restoreWindowWhenQuiet()
+                watchForStall()
             }
         case 0x0B:
             if let ds = parseDeviceState(Data(body)) {
                 applyDeviceState(ds)
+            }
+        case 0x11:
+            if let text = String(bytes: body, encoding: .utf8), !text.isEmpty {
+                log("← Crash report from the radio (\(text.count) chars)")
+                onMain { self.crashReport = text }
             }
         case 0x01, 0x02, 0x03:
             // Drop the firmware's periodic loop-frequency spam; keep other debug.
@@ -550,6 +655,21 @@ class BLEManager: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
         default:
             break
         }
+    }
+
+    // Drops the link without the auto-reconnect: retrying can't help until the
+    // radio is reflashed, and this firmware may misread our frames.
+    private func rejectOutdatedRadio(version: Int) {
+        guard !helloReceived, let p = peripheral else { return }
+        helloReceived = true
+        setupToken &+= 1
+        userInitiatedDisconnect = true
+        log("Firmware \(version) is too old (need \(MIN_FIRMWARE_VERSION)) — disconnecting")
+        onMain {
+            self.outdatedRadio = OutdatedRadio(name: self.radioName ?? p.name ?? "This radio",
+                                               firmwareVersion: version)
+        }
+        central.cancelPeripheralConnection(p)
     }
 
     // HELLO = FirmwareVersion + initial DeviceState. Seed both into the
@@ -564,6 +684,8 @@ class BLEManager: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
         onMain {
             self.hello = h
             self.deviceState = h.deviceState
+            self.crashReport = nil  // a pending one follows HELLO
+            if let name = h.deviceName { self.radioName = name }
             self.bleState = .ready
         }
         log(String(format: "← HELLO fw=%d %@ %.0f–%.0f MHz win=%d",
@@ -571,9 +693,10 @@ class BLEManager: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
             h.rfModuleType == 0 ? "VHF" : "UHF",
             h.minFreq, h.maxFreq, h.windowSize))
         if demo == nil {
-            Task {
-                await audio.start()
-                let playing = await audio.isPlaying
+            enqueueAudioWork { [weak self] in
+                guard let self else { return }
+                await self.audio.start()
+                let playing = await self.audio.isPlaying
                 self.onMain { self.audioPlaying = playing }
                 self.log(playing ? "Audio engine started" : "Audio engine failed to start")
             }
@@ -584,17 +707,16 @@ class BLEManager: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
         // from the band plan when seeded above and rides in the same frame.
         radio.beginUpdate()
         radio.markTransportReady()
-        radio.disableHardwareDeemphasis()
         radio.openAudio()  // ESP32 won't stream audio until RX_AUDIO_OPEN is set
         radio.endUpdate()
         onTransportReady?()
     }
 
     private func applyDeviceState(_ ds: DeviceStateFrame) {
-        radio.updateDeviceState(ds)
+        let events = radio.updateDeviceState(ds)
         onMain {
             self.deviceState = ds
-            self.onDeviceState?(ds)
+            self.onDeviceState?(ds, events)
         }
     }
 
@@ -622,7 +744,7 @@ class BLEManager: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
 
     // Not user-initiated, so didDisconnect queues an auto-reconnect.
     private func dropLinkForRetry(_ reason: String) {
-        log("Setup stalled (\(reason)) — dropping link to retry")
+        log("Link stalled (\(reason)) — dropping it to retry")
         setupToken &+= 1
         if let p = peripheral { central.cancelPeripheralConnection(p) }
     }
@@ -633,15 +755,58 @@ class BLEManager: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
         peripheral.delegate = self
     }
 
-    private func writeRaw(_ data: Data) {
-        guard let p = peripheral, let char = rxChar else { return }
-        let mtu    = p.maximumWriteValueLength(for: .withoutResponse)
-        var offset = 0
-        while offset < data.count {
-            let end   = min(offset + mtu, data.count)
-            p.writeValue(Data(data[offset..<end]), for: char, type: .withoutResponse)
-            offset = end
+    // Writing while CoreBluetooth's buffer is full silently drops the packet
+    // and corrupts the frame around it.
+    private func canWriteNow() -> Bool {
+        guard let p = peripheral, rxChar != nil else { return true }  // writeChunk drops it
+        // Can read false on a new link until something has been written, with
+        // no peripheralIsReady to follow.
+        if p.canSendWriteWithoutResponse || !hasWritten { return true }
+        if !writePollArmed {
+            writePollArmed = true
+            bleQueue.asyncAfter(deadline: .now() + 0.1) { [weak self] in
+                self?.writePollArmed = false
+                self?.gate.resume()
+            }
         }
+        return false
+    }
+
+    private func writeChunk(_ data: Data) {
+        guard let p = peripheral, let char = rxChar else { return }
+        hasWritten = true
+        p.writeValue(data, for: char, type: .withoutResponse)
+        restoreWindowWhenQuiet()
+    }
+
+    // The window only refills when firmware acknowledges bytes. If a packet
+    // was lost on the way the two counts never meet again and nothing more
+    // can be sent, not even an unkey; a new link starts both over.
+    private func watchForStall() {
+        guard gate.isWindowBlocked, !stallWatchArmed else { return }
+        stallWatchArmed = true
+        let token = stallToken
+        bleQueue.asyncAfter(deadline: .now() + 5) { [weak self] in
+            guard let self, self.stallToken == token else { return }
+            self.stallWatchArmed = false
+            if self.gate.isWindowBlocked { self.dropLinkForRetry("radio stopped granting send window") }
+        }
+    }
+
+    // Lost acknowledgements shrink the window for good, and voice frames are
+    // the first that stop fitting. Two quiet seconds are enough to know.
+    private func restoreWindowWhenQuiet() {
+        quietToken &+= 1
+        let token = quietToken
+        bleQueue.asyncAfter(deadline: .now() + 2) { [weak self] in
+            guard let self, self.quietToken == token, self.helloReceived else { return }
+            if self.gate.restoreWindowIfIdle() { self.log("Send window restored after lost acknowledgements") }
+        }
+    }
+
+    private func cancelStallWatch() {
+        stallToken &+= 1
+        stallWatchArmed = false
     }
 
     private func onMain(_ work: @escaping () -> Void) {

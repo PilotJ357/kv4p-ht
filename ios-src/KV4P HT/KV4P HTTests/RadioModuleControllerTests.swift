@@ -35,7 +35,7 @@ private func echo(_ d: HostDesiredState, appliedSequence: UInt32? = nil, lastErr
 
 private func makeHello(rfModuleType: UInt8, deviceState: DeviceStateFrame) -> HelloFrame {
     HelloFrame(
-        firmwareVersion: 17, radioModuleFound: true, windowSize: 1024,
+        firmwareVersion: 19, radioModuleFound: true, windowSize: 1024,
         rfModuleType: rfModuleType,
         minFreq: rfModuleType == 0 ? 134 : 400, maxFreq: rfModuleType == 0 ? 174 : 480,
         features: 0, deviceState: deviceState)
@@ -205,27 +205,6 @@ struct RadioModuleControllerTests {
         stale.sequence &-= 1
         controller.updateDeviceState(echo(stale))
         #expect(!controller.isAppliedStateInSync)
-    }
-
-    @Test func retriesCappedAtThree() {
-        let (controller, sent) = makeReadyController()
-        controller.setSquelch(6)
-        let countAfterSend = sent.frames.count
-        let lastSent = sent.frames.last!
-
-        // Firmware keeps reporting a stale sequence → retry per report, max 3.
-        var stale = lastSent
-        stale.sequence &-= 1
-        for _ in 0..<6 {
-            controller.updateDeviceState(echo(stale))
-        }
-        #expect(sent.frames.count == countAfterSend + RadioModuleController.maxDesiredStateRetries)
-        #expect(sent.frames.suffix(RadioModuleController.maxDesiredStateRetries).allSatisfy { $0 == lastSent })
-
-        // Once firmware catches up, sync restores and retries stop.
-        controller.updateDeviceState(echo(lastSent))
-        #expect(controller.isAppliedStateInSync)
-        #expect(sent.frames.count == countAfterSend + RadioModuleController.maxDesiredStateRetries)
     }
 
     @Test func noSendsBeforeTransportReady() {

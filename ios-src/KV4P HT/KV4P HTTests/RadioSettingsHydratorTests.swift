@@ -104,7 +104,7 @@ struct RadioSettingsHydratorTests {
         #expect(hydrator.update(from: desired) == .init())
         #expect(hydrator.update(from: desired, force: true) == .init(
             squelch: 3, bandwidth: DRA818_12K5, highPower: true,
-            filterHighPass: true, filterLowPass: false))
+            emphasis: false, filterHighPass: true, filterLowPass: false))
     }
 
     // Unrelated desired-state changes (PTT, tuning) don't touch settings.

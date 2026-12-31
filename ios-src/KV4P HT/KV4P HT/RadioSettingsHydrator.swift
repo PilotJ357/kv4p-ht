@@ -17,8 +17,9 @@ nonisolated struct RadioSettingsHydrator {
         var squelch: UInt8?
         var bandwidth: UInt8?          // DRA818_25K / DRA818_12K5
         var highPower: Bool?
-        // Firmware DSP stop filters (see RadioModuleController.setFilters):
+        // Firmware voice DSP (see RadioModuleController.setFilters):
         // FILTER_LOW is the high-pass, FILTER_HIGH the low-pass.
+        var emphasis: Bool?
         var filterHighPass: Bool?
         var filterLowPass: Bool?
     }
@@ -38,6 +39,7 @@ nonisolated struct RadioSettingsHydrator {
             squelch: changed { $0.squelch },
             bandwidth: changed { $0.bw },
             highPower: changed { $0.flags & HOST_STATE_HIGH_POWER != 0 },
+            emphasis: changed { $0.flags & HOST_STATE_FILTER_PRE != 0 },
             filterHighPass: changed { $0.flags & HOST_STATE_FILTER_LOW != 0 },
             filterLowPass: changed { $0.flags & HOST_STATE_FILTER_HIGH != 0 })
     }

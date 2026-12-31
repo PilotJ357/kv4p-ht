@@ -308,7 +308,7 @@ struct APRSDetailView: View {
 
     private var canResend: Bool {
         live.isOutgoing && live.kind == .message && !live.wasAcknowledged &&
-        store.ble.bleState == .ready && !store.isTxOutOfBand
+        store.ble.bleState == .ready && !store.isTxBlocked
     }
 
     var body: some View {
@@ -439,7 +439,7 @@ struct APRSComposeView: View {
 
     private var canSend: Bool {
         !messageText.trimmingCharacters(in: .whitespaces).isEmpty &&
-        store.ble.bleState == .ready && !store.isTxOutOfBand &&
+        store.ble.bleState == .ready && !store.isTxBlocked &&
         !store.callsign.trimmingCharacters(in: .whitespaces).isEmpty
     }
 

@@ -83,7 +83,7 @@ nonisolated struct TranscriptLog: Equatable {
     }
 
     static func freqString(_ freq: Float) -> String {
-        String(format: "%.3f", freq)
+        freq.mhzString
     }
 
     private mutating func trim() {

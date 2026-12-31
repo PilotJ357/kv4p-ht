@@ -15,6 +15,12 @@ enum VoiceMode: String, CaseIterable {
     }
 }
 
+/// An alert about something the radio or the app did on its own.
+struct RadioNotice: Equatable {
+    var title: String
+    var message: String
+}
+
 struct Memory: Identifiable, Codable {
     var id = UUID()
     var name: String
@@ -32,7 +38,7 @@ struct Memory: Identifiable, Codable {
     // The default APRS memory: retuned when the APRS frequency setting changes.
     var aprsRegionLinked: Bool = false
 
-    var freqString: String { String(format: "%.3f", freq) }
+    var freqString: String { freq.mhzString }
     var offsetString: String {
         if offset == 0 { return "Simplex" }
         return offset > 0 ? String(format: "+%.3f", offset) : String(format: "%.3f", offset)
@@ -217,10 +223,10 @@ class RadioStore {
     var vfoOffset: Float = 0       // MHz, 0 = simplex
     var vfoToneIndex: UInt8 = 0    // TX CTCSS index, 0 = off
     var vfoRxToneIndex: UInt8 = 0  // RX CTCSS index (tone squelch), 0 = off
-    // Set while a beacon is out on its own simplex frequency: the applied
-    // state then describes that channel, not the VFO, so it must not
-    // overwrite vfoOffset/vfoToneIndex before the restore (#56).
-    @ObservationIgnored private var isSimplexFrequencySwitchActive = false
+    // Observable copy of the controller's desired state: the channel the app
+    // is on, and the only one it transmits on. The radio's applied state runs
+    // up to a second behind it on every tune. nil until a radio is ready.
+    private(set) var desiredState: HostDesiredState?
     var captionsEnabled: Bool = false
     var isScanning: Bool = false
     var scanIndex: Int = 0
@@ -338,20 +344,32 @@ class RadioStore {
             }
         }
     }
-    var filterHighPass: Bool = true {
+    // Voice pre-/de-emphasis and stop filters run in firmware, which also
+    // saves them, so the radio is the source of truth.
+    var voiceEmphasis: Bool = false { didSet { pushFilters() } }
+    var filterHighPass: Bool = true { didSet { pushFilters() } }
+    var filterLowPass: Bool = false { didSet { pushFilters() } }
+
+    private func pushFilters() {
+        guard !isInitializing && !isApplyingDeviceStateToUI else { return }
+        radio.setFilters(emphasis: voiceEmphasis, highpass: filterHighPass, lowpass: filterLowPass)
+    }
+    // What the two buttons on the radio's case do.
+    var physicalButtons: [PhysicalButtonAction] = [.ptt, .ptt] {
         didSet {
-            if !isInitializing && !isApplyingDeviceStateToUI {
-                radio.setFilters(highpass: filterHighPass, lowpass: filterLowPass)
+            guard !isInitializing else { return }
+            for (key, action) in zip(Self.physicalButtonKeys, physicalButtons) {
+                UserDefaults.standard.set(action.rawValue, forKey: key)
             }
         }
     }
-    var filterLowPass: Bool = false {
-        didSet {
-            if !isInitializing && !isApplyingDeviceStateToUI {
-                radio.setFilters(highpass: filterHighPass, lowpass: filterLowPass)
-            }
-        }
+    var hasPhysicalButtons: Bool {
+        ble.hello.map { ($0.features & FEATURE_PHYS_PTT) != 0 } ?? false
     }
+    @ObservationIgnored private var buttonRouter = PhysicalButtonRouter()
+    // Radio buttons only act while the app is on screen: never transmit
+    // unattended.
+    @ObservationIgnored private var isForeground = true
     // FreeDV 2400B digital voice on the current channel. Set in Settings or
     // by tuning a memory (Memory.freeDv2400b). App-owned and
     // persisted: firmware forgets the flag on reboot, so it's re-pushed on
@@ -384,8 +402,10 @@ class RadioStore {
         didSet { if !isInitializing { UserDefaults.standard.set(saveTranscripts, forKey: Self.saveTranscriptsKey) } }
     }
     private(set) var transcriptLog = TranscriptLog()
-    var stickyPTT: Bool = false
-    // Voice TX time-out in seconds (0 = off); see TxTimeout.
+    var stickyPTT: Bool = false {
+        didSet { if !stickyPTT { releasePTT(.screen) } }  // don't strand a latched PTT
+    }
+    // Voice TX time-out in seconds; see TxTimeout.
     var txTimeoutSeconds: Int = TxTimeout.defaultSeconds {
         didSet { if !isInitializing { UserDefaults.standard.set(txTimeoutSeconds, forKey: Self.txTimeoutKey) } }
     }
@@ -407,17 +427,20 @@ class RadioStore {
             radio.setTxBandLimits(txBandLimits)
         }
     }
-    // Last PTT request pushed through sendRadioState.
+    /// Something holding voice PTT down; it stays keyed until all let go.
+    enum HoldSource: Hashable { case screen, button(Int) }
+    @ObservationIgnored private var pttSources: Set<HoldSource> = []
+    // The app is asking the radio to transmit voice. `isOnAir` says whether
+    // it does.
     private(set) var voicePTTKeyed = false
     private var txTimeoutTask: Task<Void, Never>?
     // Seconds left before the TOT cuts TX; nil outside the warning window.
     private(set) var txTimeoutRemaining: Int?
-    // Bumped whenever the app drops voice PTT on its own (TOT, background)
-    // so the PTT button unlatches; pttReleaseNotice says why.
-    private(set) var pttForcedReleaseCount = 0
-    var pttReleaseNotice: String?
-    // Set when a tune is refused because the module can't reach it.
-    var tuneNotice: String?
+    // Held Monitor: squelch forced open.
+    var isMonitoring: Bool { !monitorSources.isEmpty }
+    private var monitorSources: Set<HoldSource> = []
+    // Alert for something that happened without the user asking.
+    var notice: RadioNotice?
     // Re-read on foreground: the user can only change it in Settings.
     var micPermission = MicPermission(AVAudioApplication.shared.recordPermission)
     var bandwidth: UInt8 = 0 {  // 0=wide 25kHz, 1=narrow 12.5kHz
@@ -462,7 +485,10 @@ class RadioStore {
         }
         txLicenseAcknowledged = UserDefaults.standard.bool(forKey: Self.txLicenseAckKey)
         if let s = UserDefaults.standard.object(forKey: Self.txTimeoutKey) as? Int {
-            txTimeoutSeconds = s
+            txTimeoutSeconds = TxTimeout.supported(s)
+        }
+        physicalButtons = Self.physicalButtonKeys.map {
+            UserDefaults.standard.string(forKey: $0).flatMap(PhysicalButtonAction.init) ?? .ptt
         }
         saveTranscripts = UserDefaults.standard.bool(forKey: Self.saveTranscriptsKey)
         freeDv2400b = UserDefaults.standard.bool(forKey: Self.freeDv2400bKey)
@@ -508,17 +534,34 @@ class RadioStore {
         ble.onTransportReady = { [weak self] in
             DispatchQueue.main.async {
                 guard let self else { return }
-                self.hydrateUISettingsFromRadio(adoptAll: true)
-                self.radio.setFreeDv2400b(self.freeDv2400b)
+                self.buttonRouter.reset()
+                if self.radio.desiredState.flags & HOST_STATE_RADIO_CONFIG_VALID != 0 {
+                    self.hydrateUISettingsFromRadio(adoptAll: true)
+                    self.radio.setFreeDv2400b(self.freeDv2400b)
+                } else {
+                    self.tuneDefaultChannel()
+                }
+                self.syncFromController()
+                self.syncLiveActivity()
                 self.ble.setRxAudioMuted(self.effectiveRxMuted)
                 // Fire any message retries that came due while disconnected.
                 self.aprs.processDueRetries()
             }
         }
-        ble.onDeviceState = { [weak self] _ in
+        ble.onDeviceState = { [weak self] ds, events in
             guard let self else { return }
+            self.handle(events)
             self.hydrateUISettingsFromRadio()
+            self.syncFromController()
+            self.handleButtons(ds)
             self.ble.setRxAudioMuted(self.effectiveRxMuted)
+        }
+        ble.onLinkLost = { [weak self] in
+            guard let self else { return }
+            self.monitorSources = []
+            self.buttonRouter.reset()
+            self.releaseVoicePTT(notice: "Transmit stopped because the radio disconnected.")
+            self.desiredState = nil
         }
         aprs.updateBeaconTimer()
     }
@@ -559,6 +602,7 @@ class RadioStore {
     private static let txTimeoutKey = "txTimeoutSeconds"
     private static let saveTranscriptsKey = "saveTranscripts"
     private static let freeDv2400bKey = "freeDv2400bEnabled"
+    private static let physicalButtonKeys = ["physicalButton1", "physicalButton2"]
     private static let txBandPlanKey = "txBandPlan"
     // Android's AppSetting names.
     private static let txMin2mKey = "min2mTxFreq"
@@ -692,42 +736,80 @@ class RadioStore {
     // the applied state on each frame (see RadioSettingsHydrator). adoptAll
     // on a new connection: the UI takes the radio's settings wholesale.
     private func hydrateUISettingsFromRadio(adoptAll: Bool = false) {
-        guard let ds = radio.deviceState else { return }
-        let update = settingsHydrator.update(from: radio.desiredState, force: adoptAll)
+        guard radio.deviceState != nil else { return }
+        let desired = radio.desiredState
+        let update = settingsHydrator.update(from: desired, force: adoptAll)
         isApplyingDeviceStateToUI = true
         defer { isApplyingDeviceStateToUI = false }
         if let v = update.squelch { squelch = v }
         if let v = update.bandwidth { bandwidth = v == DRA818_25K ? 0 : 1 }
         if let v = update.highPower { txPower = (!radio.hasHighLowPowerSwitch || v) ? "High" : "Low" }
-        // The DSP filters sit after the AFSK/squelch taps, so they only shape
-        // voice audio.
+        if let v = update.emphasis { voiceEmphasis = v }
         if let v = update.filterHighPass { filterHighPass = v }
         if let v = update.filterLowPass { filterLowPass = v }
-        if let vfo = Self.appliedVfoConfig(ds, simplexSwitchActive: isSimplexFrequencySwitchActive) {
+        if let vfo = Self.vfoConfig(from: desired) {
             vfoOffset = vfo.offset
             vfoToneIndex = vfo.toneIndex
             vfoRxToneIndex = vfo.rxToneIndex
         }
     }
 
-    // VFO offset/tone implied by an applied state, or nil when it belongs
-    // to a temporary simplex frequency switch and must be ignored.
-    nonisolated static func appliedVfoConfig(
-        _ ds: DeviceStateFrame, simplexSwitchActive: Bool
+    // VFO offset and tones of a desired state. Desired, not applied: applied
+    // still describes the previous channel right after a tune, and taking it
+    // would move the next transmission to the wrong offset.
+    nonisolated static func vfoConfig(
+        from desired: HostDesiredState
     ) -> (offset: Float, toneIndex: UInt8, rxToneIndex: UInt8)? {
-        guard !simplexSwitchActive else { return nil }
-        return (ds.freqTx - ds.freqRx, ds.ctcssTx, ds.ctcssRx)
+        guard desired.flags & HOST_STATE_RADIO_CONFIG_VALID != 0 else { return nil }
+        return (desired.freqTx - desired.freqRx, desired.ctcssTx, desired.ctcssRx)
     }
 
-    // Retunes simplex (no offset/tone) to `freq` for `body`, then restores
-    // the original VFO channel with its offset and tone intact.
-    func withSimplexFrequency(_ freq: Float, _ body: () async -> Void) async {
-        let originalFreq = currentFreq
-        isSimplexFrequencySwitchActive = true
-        sendRadioState(freq: freq, simplexOverride: true)
-        await body()
-        isSimplexFrequencySwitchActive = false
-        sendRadioState(freq: originalFreq)
+    // Call after anything that may have changed the controller's state.
+    private func syncFromController() {
+        let desired = radio.deviceState == nil ? nil : radio.desiredState
+        if desired != desiredState { desiredState = desired }
+        // The controller drops PTT by itself when the TX channel becomes
+        // illegal or the radio lets go of it.
+        if voicePTTKeyed, !radio.isPttRequested { endVoicePTT() }
+    }
+
+    // A radio with nothing saved (fresh flash) isn't tuned anywhere and its
+    // zeroed settings aren't anyone's choice: give it a channel and the app's.
+    private func tuneDefaultChannel() {
+        guard radio.isModuleFound else { return }
+        vfoOffset = 0
+        vfoToneIndex = 0
+        vfoRxToneIndex = 0
+        sendRadioState(freq: defaultFreq)
+        _ = settingsHydrator.update(from: radio.desiredState)
+    }
+
+    // National simplex calling frequency for the module's band.
+    private var defaultFreq: Float {
+        ble.hello?.rfModuleType == 1 ? 446.0 : 146.52
+    }
+
+    private func handle(_ events: [RadioModuleController.Event]) {
+        for event in events {
+            switch event {
+            case .pttReleased:
+                // Already let go, or pressed again since: nothing to explain.
+                guard voicePTTKeyed, !radio.isPttRequested else { continue }
+                endVoicePTT()
+                notice = RadioNotice(title: "Transmit stopped",
+                                     message: "The radio stopped transmitting because it wasn't getting audio. Move closer to it and try again.")
+            case .tuneFailed(let freq):
+                if radio.hasFreeDv2400b {
+                    freeDv2400b = radio.desiredState.flags & HOST_STATE_FREEDV_2400B != 0
+                }
+                // Scan just moves on.
+                guard !isScanning else { continue }
+                notice = RadioNotice(title: "Can't tune",
+                                     message: "The radio didn't accept \(freq.mhzString) MHz, so it's back on the previous channel.")
+            case .moduleNotResponding:
+                notice = RadioNotice(title: "Radio not responding", message: Self.moduleMissingMessage)
+            }
+        }
     }
 
     private func configureSpeechManager() {
@@ -828,7 +910,7 @@ class RadioStore {
     }
 
     private func startCaptionsIfReceiving() {
-        guard captionsStatus == .listening, !captionsSuspended, !isSquelched,
+        guard captionsStatus == .listening, !captionsSuspended, isReceivingSignal,
               !speechManager.isSegmentActive else { return }
         captionRetryTask?.cancel()
         if let segmentID = speechManager.startSegment() {
@@ -843,7 +925,7 @@ class RadioStore {
 
     private func scheduleCaptionRetry() {
         captionRetryTask?.cancel()
-        guard captionsStatus == .listening, !captionsSuspended, !isSquelched else { return }
+        guard captionsStatus == .listening, !captionsSuspended, isReceivingSignal else { return }
         captionRetryTask = Task { [weak self] in
             try? await Task.sleep(for: Self.captionRetryDelay)
             guard !Task.isCancelled else { return }
@@ -879,12 +961,12 @@ class RadioStore {
     var isHighPower: Bool { txPower == "High" }
 
     var currentFreq: Float {
-        ble.deviceState?.freqRx ?? 146.52
+        guard let desiredState, desiredState.flags & HOST_STATE_RADIO_CONFIG_VALID != 0
+        else { return defaultFreq }
+        return desiredState.freqRx
     }
 
-    var currentFreqString: String {
-        String(format: "%.3f", currentFreq)
-    }
+    var currentFreqString: String { currentFreq.mhzString }
 
     // Firmware reports RSSI in RX and TX audio level in TX through the same
     // field (full-scale TX audio ≈ 90), so the meter follows both.
@@ -897,17 +979,27 @@ class RadioStore {
         ble.deviceState?.rssi ?? 0
     }
 
-    // Applied TX offset from firmware state; preserves split TX/RX config
-    // that has no matching memory.
+    // TX offset of the current channel; preserves split TX/RX config that has
+    // no matching memory.
     var currentTxOffset: Float {
-        guard let ds = ble.deviceState else { return 0 }
-        return ds.freqTx - ds.freqRx
+        desiredState.map { $0.freqTx - $0.freqRx } ?? 0
     }
 
-    // Where PTT would key (sendRadioState: VFO freq + offset) is outside the
-    // amateur band, so the controller withholds TX_ALLOWED and PTT. Built
+    private var currentTxFreq: Float { currentFreq + currentTxOffset }
+
+    // PTT would do nothing: the radio module is dead, or the TX channel is
+    // outside the amateur band so the controller withholds TX_ALLOWED. Built
     // from observed state so the PTT button tracks it; false before HELLO.
-    var isTxOutOfBand: Bool { txBlockReason != nil }
+    var isTxBlocked: Bool { isModuleMissing || txBlockReason != nil }
+
+    // The firmware can't reach its SA818 module.
+    var isModuleMissing: Bool {
+        guard let hello = ble.hello else { return false }
+        return !hello.radioModuleFound && ble.deviceState?.radioModuleStatus != RADIO_STATUS_FOUND
+    }
+
+    static let moduleMissingMessage =
+        "The radio module isn't responding. Turn the radio off and on again."
 
     var txBlockReason: TxBlockReason? {
         txBlockReason(bandwidth: bandwidth == 0 ? DRA818_25K : DRA818_12K5)
@@ -916,7 +1008,7 @@ class RadioStore {
     private func txBlockReason(bandwidth bw: UInt8) -> TxBlockReason? {
         guard let hello = ble.hello else { return nil }
         return BandPlan.txBlockReason(
-            onFrequency: currentFreq + vfoOffset,
+            onFrequency: currentTxFreq,
             bandwidth: bw,
             rfModuleType: hello.rfModuleType,
             limits: txBandLimits,
@@ -925,9 +1017,13 @@ class RadioStore {
 
     // Why it's RX ONLY, in a line for under the PTT button and APRS forms.
     var rxOnlyMessage: String? {
+        if isModuleMissing {
+            guard ble.hello?.isHardwareConfigMissing == true else { return Self.moduleMissingMessage }
+            return "The radio module isn't responding, and the radio has no hardware configuration saved. Flash it again at kv4p.com."
+        }
         guard let reason = txBlockReason else { return nil }
         return reason.message(
-            txFreq: currentFreq + vfoOffset, rxFreq: currentFreq,
+            txFreq: currentTxFreq, rxFreq: currentFreq,
             planLabel: txBandPlan.label, moduleRange: ble.hello?.tuneRange,
             narrowFits: bandwidth == 0 && txBlockReason(bandwidth: DRA818_12K5) == nil)
     }
@@ -936,7 +1032,7 @@ class RadioStore {
     // license checks: it never captures audio (BLEManager only starts the mic
     // for a real link) and never transmits RF.
     var voicePTTGate: PTTGate.Decision {
-        PTTGate.decide(outOfBand: isTxOutOfBand, licenseAcked: txLicenseAcknowledged,
+        PTTGate.decide(outOfBand: isTxBlocked, licenseAcked: txLicenseAcknowledged,
                        mic: micPermission, micRequired: !ble.isDemo)
     }
 
@@ -946,10 +1042,9 @@ class RadioStore {
         return offset > 0 ? String(format: "+%.3f", offset) : String(format: "%.3f", offset)
     }
 
-    // Applied TX/RX tones from firmware state.
     var currentToneString: String {
-        guard let ds = ble.deviceState else { return "Off" }
-        return Self.toneString(tx: ds.ctcssTx, rx: ds.ctcssRx)
+        guard let desiredState else { return "Off" }
+        return Self.toneString(tx: desiredState.ctcssTx, rx: desiredState.ctcssRx)
     }
 
     // "PL" = TX only, "TSQL" = same tone both ways, else "TX/RX" Hz pair.
@@ -969,7 +1064,7 @@ class RadioStore {
         guard let ds = ble.deviceState else { return .idle }
         switch ds.mode {
         case 0: return .tx
-        case 1: return isSquelched ? .idle : .rx
+        case 1: return isSquelched ? .idle : isSquelchForcedOpen ? .monitor : .rx
         default: return .idle
         }
     }
@@ -997,6 +1092,20 @@ class RadioStore {
         return (ds.flags & DEVICE_STATE_SQUELCHED) != 0
     }
 
+    // The radio itself opened squelch. Monitor opens it on plain noise.
+    var isReceivingSignal: Bool { !isSquelched && !isSquelchForcedOpen }
+
+    // Also covers the last frame reported before the radio saw Monitor end.
+    private var isSquelchForcedOpen: Bool {
+        isMonitoring || (ble.deviceState?.flags ?? 0) & HOST_STATE_SQ_OPEN_OVERRIDE != 0
+    }
+
+    // The radio is transmitting because of the current PTT press.
+    var isOnAir: Bool {
+        // Reads the observable frame so views follow it.
+        voicePTTKeyed && ble.deviceState?.mode == 0 && radio.isVoiceTxActive
+    }
+
     var isTunedToAprsFreq: Bool {
         guard aprsBeaconFrequency != "Current",
               let aprsFreq = Float(aprsBeaconFrequency) else { return false }
@@ -1020,7 +1129,7 @@ class RadioStore {
         let state = ble.bleState
         if state == .idle || !aprsNotify.liveActivityEnabled {
             liveActivity.end()
-        } else if state == .ready, ble.deviceState != nil {
+        } else if state == .ready, desiredState != nil {
             if isAprsActive {
                 liveActivity.start(enabled: true)
             } else {
@@ -1034,12 +1143,13 @@ class RadioStore {
     }
 
     var effectiveRxMuted: Bool {
-        isSquelched || isOnAprsFreq
+        // Holding Monitor asks to hear the channel, packets included.
+        !isMonitoring && (isSquelched || isOnAprsFreq)
     }
 
     func checkSquelchTransition() {
         let now = Date()
-        let squelched = isSquelched
+        let squelched = !isReceivingSignal
         let action = squelchGate.update(squelched: squelched, now: now)
         // Diagnostic: a short open/closed interval here means the firmware
         // squelch flag is flapping.
@@ -1084,6 +1194,9 @@ class RadioStore {
     func enterBackground() {
         // Background audio keeps the mic live, so a latched sticky PTT would
         // stay keyed with nobody watching. Never transmit unattended.
+        isForeground = false
+        buttonRouter.cancel()
+        endMonitor()
         releaseVoicePTT(notice: "Transmit stopped because the app left the foreground.")
         aprs.enterBackground()
         ble.setAudioSampleHook(nil)
@@ -1097,6 +1210,7 @@ class RadioStore {
     }
 
     func enterForeground() {
+        isForeground = true
         aprs.enterForeground()
         setupAudioSampleHook()
         ble.recoverAudioIfNeeded()
@@ -1133,20 +1247,21 @@ class RadioStore {
     }
 
     /// Why a tune can't go out, or nil. The SA818 rejects frequencies outside
-    /// its range and firmware retries that forever, hanging the radio.
+    /// its range, and FW 19 (tag v2.1.0.1) retries that forever.
     nonisolated static func tuneRejection(rx: Float, tx: Float, min lo: Float, max hi: Float) -> String? {
         let range = String(format: "%.0f–%.0f MHz", lo, hi)
         if rx < lo || rx > hi {
-            return String(format: "%.3f MHz is outside this radio's ", rx) + range + " range."
+            return "\(rx.mhzString) MHz is outside this radio's " + range + " range."
         }
         if tx < lo || tx > hi {
-            return String(format: "Transmit frequency %.3f MHz is outside this radio's ", tx) + range + " range."
+            return "Transmit frequency \(tx.mhzString) MHz is outside this radio's " + range + " range."
         }
         return nil
     }
 
     func startScan() {
         guard !scanList.isEmpty else { return }
+        endMonitor()
         isScanning = true
         scanPaused = false
         scanIndex = 0
@@ -1186,7 +1301,7 @@ class RadioStore {
         let list = scanList
         guard isScanning, !list.isEmpty else { return }
         let ds = ble.deviceState
-        let active = !isSquelched || ds?.mode == 0 || voicePTTKeyed
+        let active = isReceivingSignal || ds?.mode == 0 || voicePTTKeyed
         let decision = scanGate.update(appliedRxFreq: ds?.freqRx, active: active, now: Date())
         let paused = decision == .hold
         if scanPaused != paused { scanPaused = paused }
@@ -1213,24 +1328,22 @@ class RadioStore {
     }
 
     // User-intent helper: pushes the current UI settings + VFO channel
-    // config (and optional freq/PTT change) into the controller's desired
-    // state as one batch. The controller decides if a DesiredState frame
-    // actually goes out. Offset and tone come from the VFO fields — tuning
-    // a memory seeds them first via applyMemory.
-    // simplexOverride: transmit on the RX frequency with no tones, without
-    // touching the VFO fields (APRS frequency-switch beacons are simplex).
-    // TX_ALLOWED follows the resulting TX freq/bandwidth inside the
-    // controller, which also drops `ptt` when that's out of band.
-    func sendRadioState(freq: Float? = nil, ptt: Bool = false, simplexOverride: Bool = false) {
+    // config (and optional new frequency) into the controller's desired
+    // state as one batch, and unkeys. The controller decides if a DesiredState
+    // frame actually goes out. Offset and tone come from the VFO fields —
+    // tuning a memory seeds them first via applyMemory. TX_ALLOWED follows the
+    // resulting TX freq/bandwidth inside the controller.
+    func sendRadioState(freq: Float? = nil) {
         let rxFreq = freq ?? currentFreq
-        let txFreq = rxFreq + (simplexOverride ? 0 : vfoOffset)
-        if let notice = Self.tuneRejection(rx: rxFreq, tx: txFreq,
+        // Offset is stored as a difference; adding it back may be off by a
+        // rounding step, so an unchanged channel keeps its exact TX frequency.
+        let txFreq = rxFreq == desiredState?.freqRx && abs(vfoOffset - currentTxOffset) < 0.00005
+            ? desiredState?.freqTx ?? rxFreq : rxFreq + vfoOffset
+        endVoicePTT()
+        if let reason = Self.tuneRejection(rx: rxFreq, tx: txFreq,
                                            min: radio.minRadioFreq, max: radio.maxRadioFreq) {
-            // Don't tune (the controller would drop it anyway), but never
-            // leave PTT keyed because the tune was refused.
-            tuneNotice = notice
-            radio.pttUp()
-            updateVoiceTx(keyed: false)
+            // Don't tune (the controller would drop it anyway).
+            notice = RadioNotice(title: "Can't tune", message: reason)
             return
         }
         radio.beginUpdate()
@@ -1238,22 +1351,122 @@ class RadioStore {
         radio.setRxFrequency(rxFreq)
         radio.setSquelch(effectiveSquelch)
         radio.setBandwidth(bandwidth == 0 ? DRA818_25K : DRA818_12K5)
-        radio.setTxTone(simplexOverride ? 0 : vfoToneIndex)
-        radio.setRxTone(simplexOverride ? 0 : vfoRxToneIndex)
-        radio.setFilters(highpass: filterHighPass, lowpass: filterLowPass)
+        radio.setTxTone(vfoToneIndex)
+        radio.setRxTone(vfoRxToneIndex)
+        radio.setFilters(emphasis: voiceEmphasis, highpass: filterHighPass, lowpass: filterLowPass)
         radio.setHighPower(isHighPower)
         radio.setFreeDv2400b(freeDv2400b)
-        if ptt { radio.pttDown() } else { radio.pttUp() }
         radio.endUpdate()
-        updateVoiceTx(keyed: ptt)
+        syncFromController()
     }
 
-    // Unkeys voice PTT if it's on and tells the UI to unlatch + explain.
-    func releaseVoicePTT(notice: String) {
+    // MARK: - Voice PTT
+
+    // PTT changes nothing but the PTT request: the radio transmits on the
+    // channel it was last asked for, once it has confirmed it. Returns false
+    // if the controller refused. Check voicePTTGate first.
+    @discardableResult
+    func pressPTT(_ source: HoldSource) -> Bool {
+        endMonitor()
+        radio.pttDown()
+        guard radio.isPttRequested else { return false }
+        pttSources.insert(source)
+        updateVoiceTx(keyed: true)
+        syncFromController()
+        return true
+    }
+
+    func releasePTT(_ source: HoldSource) {
+        guard pttSources.remove(source) != nil, pttSources.isEmpty else { return }
+        endVoicePTT()
+        syncFromController()
+    }
+
+    private func endVoicePTT() {
+        pttSources = []
+        radio.pttUp()
+        updateVoiceTx(keyed: false)
+    }
+
+    // Unkeys voice PTT if it's on and explains why.
+    func releaseVoicePTT(notice message: String) {
         guard voicePTTKeyed else { return }
-        sendRadioState(ptt: false)
-        pttForcedReleaseCount += 1
-        pttReleaseNotice = notice
+        endVoicePTT()
+        notice = RadioNotice(title: "Transmit stopped", message: message)
+    }
+
+    // MARK: - Monitor
+
+    func startMonitor(_ source: HoldSource) {
+        guard ble.bleState == .ready, !isModuleMissing, !voicePTTKeyed, !isScanning else { return }
+        monitorSources.insert(source)
+        radio.setMonitor(true)
+        ble.setRxAudioMuted(effectiveRxMuted)
+        syncFromController()
+    }
+
+    func stopMonitor(_ source: HoldSource) {
+        if monitorSources == [source] { endMonitor() } else { monitorSources.remove(source) }
+    }
+
+    // Ends it no matter what is holding it.
+    private func endMonitor() {
+        guard isMonitoring else { return }
+        monitorSources = []
+        radio.setMonitor(false)
+        ble.setRxAudioMuted(effectiveRxMuted)
+        syncFromController()
+    }
+
+    // MARK: - Buttons on the radio
+
+    private func handleButtons(_ ds: DeviceStateFrame) {
+        let outputs = buttonRouter.update(flags: ds.flags, assignments: physicalButtons,
+                                          enabled: isForeground && !isScanning)
+        for output in outputs {
+            switch output {
+            case .begin(.ptt, let button):     pressRadioPTT(button)
+            case .end(.ptt, let button):       releasePTT(.button(button))
+            case .begin(.monitor, let button): startMonitor(.button(button))
+            case .end(.monitor, let button):   stopMonitor(.button(button))
+            case .begin(.beacon, _):           Task { await beaconFromRadio() }
+            case .begin(.none, _), .end:       break
+            }
+        }
+    }
+
+    // Same gate as the on-screen button, but the user is looking at the radio,
+    // so a refusal has to say why.
+    private func pressRadioPTT(_ button: Int) {
+        let reason: String
+        switch voicePTTGate {
+        case .key:
+            pressPTT(.button(button))
+            return
+        case .requestMic:
+            requestMicPermission()
+            return
+        case .needsLicenseAck:
+            reason = "Press PTT on the Voice screen once to confirm you're licensed. After that the radio's button works too."
+        case .micDenied:
+            reason = "Allow microphone access in Settings to transmit voice."
+        case .outOfBand:
+            reason = rxOnlyMessage ?? "This channel is receive only."
+        }
+        notice = RadioNotice(title: "Can't transmit", message: reason)
+    }
+
+    private func beaconFromRadio() async {
+        let reason: String
+        switch await aprs.sendManualBeacon() {
+        case .sent:          return
+        case .notReady:      reason = "Set your callsign in Settings first."
+        case .noConsent:     reason = "Turn on position beacons in Beacon settings first."
+        case .outOfBand:     reason = "The beacon frequency is outside your TX band plan."
+        case .staleLocation: reason = "No recent location fix."
+        case .noLocation(let access): reason = access.explanation ?? "No location available."
+        }
+        notice = RadioNotice(title: "Beacon not sent", message: reason)
     }
 
     // Arms the TOT on key-up edge, disarms on unkey.
@@ -1286,6 +1499,13 @@ class RadioStore {
     // Batched so the bandwidth/voice-mode didSets and the channel push go out as one
     // DesiredState; the controller re-derives TX_ALLOWED for the new margin.
     func applyMemory(_ mem: Memory) {
+        // Check first: its bandwidth and voice mode mustn't land on this channel.
+        if let reason = Self.tuneRejection(rx: mem.freq, tx: mem.freq + mem.offset,
+                                           min: radio.minRadioFreq, max: radio.maxRadioFreq) {
+            endVoicePTT()
+            notice = RadioNotice(title: "Can't tune", message: reason)
+            return
+        }
         lastAppliedMemoryId = mem.id
         radio.beginUpdate()
         vfoOffset = mem.offset
@@ -1353,11 +1573,12 @@ class RadioStore {
 }
 
 enum RadioRxState: CaseIterable {
-    case idle, rx, tx
+    case idle, rx, monitor, tx
     var label: String {
         switch self {
         case .idle: return "IDLE"
         case .rx:   return "RECEIVING"
+        case .monitor: return "MONITOR"
         case .tx:   return "TRANSMIT"
         }
     }

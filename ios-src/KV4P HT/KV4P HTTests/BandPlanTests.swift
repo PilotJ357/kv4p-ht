@@ -254,7 +254,7 @@ struct BandPlanTests {
             ctcssTx: 0, squelch: 0, ctcssRx: 0, radioModuleStatus: RADIO_STATUS_FOUND,
             mode: 1, lastError: 0, rssi: 0)
         func hello(_ lo: Float, _ hi: Float) -> HelloFrame {
-            HelloFrame(firmwareVersion: 17, radioModuleFound: true, windowSize: 1024,
+            HelloFrame(firmwareVersion: 19, radioModuleFound: true, windowSize: 1024,
                        rfModuleType: 0, minFreq: lo, maxFreq: hi, features: 0, deviceState: ds)
         }
         #expect(hello(134, 174).tuneRange == 134.0...174.0)

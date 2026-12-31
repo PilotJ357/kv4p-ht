@@ -163,6 +163,26 @@ struct SettingsView: View {
             }
             .settingsRowStyle(t)
 
+            // Buttons on the radio's case
+            if store.hasPhysicalButtons {
+                Section {
+                    ForEach(store.physicalButtons.indices, id: \.self) { i in
+                        Picker(selection: $store.physicalButtons[i]) {
+                            ForEach(PhysicalButtonAction.allCases) { Text($0.label).tag($0) }
+                        } label: {
+                            Text("Button \(i + 1)").foregroundStyle(t.label)
+                        }
+                        .pickerStyle(.menu)
+                        .tint(t.label2)
+                    }
+                } header: {
+                    Text("Radio buttons").foregroundStyle(t.label2)
+                } footer: {
+                    Text("They work only while this app is open on screen.").foregroundStyle(t.label2)
+                }
+                .settingsRowStyle(t)
+            }
+
             // TX band plan
             Section {
                 TxBandPlanRows(store: store)
@@ -175,13 +195,17 @@ struct SettingsView: View {
 
             // Audio filters
             Section {
+                SettingsToggle(title: "Pre- and de-emphasis", isOn: $store.voiceEmphasis)
                 SettingsToggle(title: "High-pass", isOn: $store.filterHighPass)
                 SettingsToggle(title: "Low-pass",  isOn: $store.filterLowPass)
                 BandwidthRow(store: store)
+                    // It would retune the radio and drop the carrier.
+                    .disabled(store.voicePTTKeyed)
             } header: {
                 Text("Audio filters").foregroundStyle(t.label2)
             } footer: {
-                Text("Controlled by firmware.").foregroundStyle(t.label2)
+                Text("Emphasis matches how most FM radios shape voice. Turn it on if voices sound thin or hissy, or if others say you sound muffled. These are saved in the radio.")
+                    .foregroundStyle(t.label2)
             }
             .settingsRowStyle(t)
 
@@ -528,6 +552,9 @@ struct DeviceInfoView: View {
         Form {
             Section {
                 if let hello = store.ble.hello {
+                    if let name = store.ble.radioName {
+                        DeviceDetailRow(label: "Name", value: name)
+                    }
                     DeviceDetailRow(label: "Firmware", value: "v\(hello.firmwareVersion)")
                     DeviceDetailRow(label: "Radio Module", value: hello.radioModuleFound ? "Found" : "Not found")
                     DeviceDetailRow(label: "RF Module", value: hello.rfModuleType == 0 ? "VHF" : "UHF")
@@ -539,8 +566,30 @@ struct DeviceInfoView: View {
                 }
             } header: {
                 Text("Hello Frame").foregroundStyle(t.label2)
+            } footer: {
+                if store.ble.hello?.isHardwareConfigMissing == true {
+                    Text("No hardware configuration is saved in this radio, so it uses the defaults. That's normal on V1 boards. If buttons, power levels or the radio module don't work, flash it again at kv4p.com.")
+                        .foregroundStyle(t.label2)
+                }
             }
             .settingsRowStyle(t)
+
+            if let report = store.ble.crashReport {
+                Section {
+                    Text(report)
+                        .font(.caption.monospaced())
+                        .foregroundStyle(t.label)
+                        .textSelection(.enabled)
+                    ShareLink("Share report", item: report)
+                        .foregroundStyle(t.accent)
+                } header: {
+                    Text("Radio crash report").foregroundStyle(t.label2)
+                } footer: {
+                    Text("The radio's firmware crashed and restarted. The report clears when you turn the radio off and on. Share it with the kv4p HT developers if this keeps happening.")
+                        .foregroundStyle(t.label2)
+                }
+                .settingsRowStyle(t)
+            }
         }
         .scrollContentBackground(.hidden)
         .background(t.bg.ignoresSafeArea())

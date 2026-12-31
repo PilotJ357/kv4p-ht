@@ -8,8 +8,15 @@ import Foundation
 /// must be emitted. UI writes go through the problem-oriented setters, which
 /// mutate desired state and send a `HostDesiredState` frame only when
 /// something actually changed. Firmware `DEVICE_STATE` frames feed
-/// `updateDeviceState(_:)`, which tracks applied-state sync and retries the
-/// last sent desired state (up to `maxDesiredStateRetries`) on mismatch.
+/// `updateDeviceState(_:)`, which compares them with the last frame sent:
+///
+/// - applied sequence behind, no error: still tuning. Normal for up to a
+///   second on every tune; only resent if it stays that way.
+/// - behind with an error: the module refused the channel. Firmware doesn't
+///   retry, so the frame is resent a few times, then the last channel that
+///   worked is restored.
+/// - caught up but different, or ahead: something else changed the radio (its
+///   transmit watchdog, another host). Follow the radio, never re-key PTT.
 ///
 /// TX_ALLOWED is derived here, not set by callers: every desired-state change
 /// re-checks the TX frequency and bandwidth against `BandPlan` for the HELLO
@@ -21,7 +28,32 @@ import Foundation
 /// the internal lock is held, so it must not call back into this class
 /// synchronously (BLEManager dispatches onto bleQueue).
 nonisolated final class RadioModuleController: @unchecked Sendable {
+    /// Things a device state revealed that the user should hear about.
+    enum Event: Equatable, Sendable {
+        /// The radio dropped a voice PTT the host still wanted.
+        case pttReleased
+        /// The module refused this RX frequency (MHz); the last working
+        /// channel is being restored.
+        case tuneFailed(Float)
+        /// The module refuses the last working channel too.
+        case moduleNotResponding
+    }
+
     static let maxDesiredStateRetries = 3
+    /// A frame still unapplied after this long was probably lost.
+    static let lostFrameTimeout: TimeInterval = 2
+    /// Spacing between resends after a refused channel. Longer than the
+    /// firmware's module timeout (500 ms), so each resend gets its own answer.
+    static let failureRetryInterval: TimeInterval = 0.6
+    /// How long an error may outlast an applied frame before it's cleared
+    /// with a fresh one (a failed packet override leaves one behind).
+    static let staleErrorTimeout: TimeInterval = 1
+
+    // Per-connection requests firmware doesn't share between hosts.
+    private static let sessionFlags: UInt16 =
+        HOST_STATE_RX_AUDIO_OPEN
+        | HOST_STATE_ENABLE_STATUS_REPORTS
+        | HOST_STATE_SQ_OPEN_OVERRIDE
 
     private static let desiredDeviceFlagsMask: UInt16 =
         HOST_STATE_RADIO_CONFIG_VALID
@@ -35,6 +67,7 @@ nonisolated final class RadioModuleController: @unchecked Sendable {
         | HOST_STATE_TX_ALLOWED
         | HOST_STATE_ENABLE_STATUS_REPORTS
         | HOST_STATE_FREEDV_2400B
+        | HOST_STATE_SQ_OPEN_OVERRIDE
 
     private static let defaultDesiredFlags: UInt16 =
         HOST_STATE_HIGH_POWER | HOST_STATE_RSSI_ENABLED | HOST_STATE_ENABLE_STATUS_REPORTS
@@ -52,10 +85,30 @@ nonisolated final class RadioModuleController: @unchecked Sendable {
     private var updateDepth = 0
     private var lastDesiredStateSent: HostDesiredState?
     private var lastDeviceState: DeviceStateFrame?
-    private var lastPhysPttDown = false
     private var _appliedStateInSync = false
     private var transportReady = false
-    private var desiredStateRetries = 0
+    // False while the firmware can't talk to its SA818. Nothing is sent then:
+    // a desired state would be saved by firmware without ever being tuned.
+    private var moduleFound = false
+    // Last channel the radio confirmed, restored when a tune is refused.
+    private var lastGoodState: HostDesiredState?
+    private var lastSendAt: TimeInterval = 0
+    private var failureResends = 0
+    private var gaveUp = false
+    private var staleErrorSince: TimeInterval?
+    private var raceAdoptions = 0
+    // Sequence of the frame that requested the current PTT.
+    private var pttSequence: UInt32?
+    // Changing squelch or bandwidth retunes the module, which drops the
+    // carrier, so these wait for unkey.
+    private var deferredSquelch: UInt8?
+    private var deferredBandwidth: UInt8?
+
+    private let now: () -> TimeInterval
+
+    init(now: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }) {
+        self.now = now
+    }
 
     // MARK: - Transport lifecycle
 
@@ -63,8 +116,9 @@ nonisolated final class RadioModuleController: @unchecked Sendable {
         withLock {
             self.send = send
             transportReady = false
+            moduleFound = true
             lastDesiredStateSent = _desiredState
-            desiredStateRetries = 0
+            resetRecovery()
         }
     }
 
@@ -79,11 +133,16 @@ nonisolated final class RadioModuleController: @unchecked Sendable {
         withLock {
             send = nil
             transportReady = false
+            _desiredState.flags &= ~(HOST_STATE_PTT_REQUESTED | HOST_STATE_SQ_OPEN_OVERRIDE)
             lastDesiredStateSent = nil
             lastDeviceState = nil
+            lastGoodState = nil
             firmwareInfo = nil
             _appliedStateInSync = false
-            desiredStateRetries = 0
+            pttSequence = nil
+            deferredSquelch = nil
+            deferredBandwidth = nil
+            resetRecovery()
         }
     }
 
@@ -92,6 +151,7 @@ nonisolated final class RadioModuleController: @unchecked Sendable {
     func seedFirmwareInfo(_ hello: HelloFrame) {
         withLock {
             firmwareInfo = hello
+            moduleFound = hello.radioModuleFound
             updateDesiredState { _ in }  // module type moves the TX band
         }
     }
@@ -99,13 +159,13 @@ nonisolated final class RadioModuleController: @unchecked Sendable {
     func seedFromDeviceState(_ state: DeviceStateFrame) {
         withLock {
             lastDeviceState = state
-            lastPhysPttDown = isPhysPttDown
             _desiredState = desiredBaseline(from: state)
+            lastGoodState = state.hasRadioConfig && state.lastError == 0 ? _desiredState : nil
             // Strip STATUS_REPORTS from the no-op baseline so the post-HELLO
             // flush always emits at least one frame that (re-)enables reports.
             lastDesiredStateSent = withFlags(_desiredState, _desiredState.flags & ~HOST_STATE_ENABLE_STATUS_REPORTS)
             _appliedStateInSync = isDeviceStateInSync(state, with: lastDesiredStateSent)
-            desiredStateRetries = 0
+            resetRecovery()
             // Firmware persists TX_ALLOWED in NVS; re-derive it for this tune.
             applyTxPolicy(&_desiredState)
         }
@@ -137,7 +197,7 @@ nonisolated final class RadioModuleController: @unchecked Sendable {
             guard updateDepth > 0 else { return }
             updateDepth -= 1
             if updateDepth == 0 {
-                sendDesiredStateIfChanged()
+                sendDesiredStateIfChanged(force: gaveUp)
             }
         }
     }
@@ -148,7 +208,10 @@ nonisolated final class RadioModuleController: @unchecked Sendable {
     func pttUp()   { setDesiredFlag(HOST_STATE_PTT_REQUESTED, false) }
 
     func setBandwidth(_ bandwidth: UInt8) {
-        updateRadioConfig { $0.bw = bandwidth }
+        withLock {
+            if isPttRequested { deferredBandwidth = bandwidth; return }
+            updateRadioConfig { $0.bw = bandwidth }
+        }
     }
 
     func setTxFrequency(_ txFrequency: Float) {
@@ -172,27 +235,29 @@ nonisolated final class RadioModuleController: @unchecked Sendable {
     }
 
     func setSquelch(_ squelch: UInt8) {
-        updateRadioConfig { $0.squelch = squelch }
+        withLock {
+            if isPttRequested { deferredSquelch = squelch; return }
+            updateRadioConfig { $0.squelch = squelch }
+        }
     }
 
-    /// Firmware (dkaukov v2) bypasses the SA818's own HPF/LPF and runs the
-    /// stop filters in DSP on the voice path: FILTER_LOW cuts below 300 Hz
-    /// (high-pass), FILTER_HIGH cuts above 3 kHz (low-pass). FILTER_PRE is
-    /// never sent — see `disableHardwareDeemphasis()`.
-    func setFilters(highpass: Bool, lowpass: Bool) {
+    /// Voice DSP in firmware, on the voice path only (squelch, APRS and FreeDV
+    /// tap the audio before it). FILTER_LOW cuts below 300 Hz (high-pass),
+    /// FILTER_HIGH cuts above 3 kHz (low-pass), FILTER_PRE is RX de-emphasis
+    /// plus TX pre-emphasis.
+    func setFilters(emphasis: Bool, highpass: Bool, lowpass: Bool) {
         withLock {
             var flags = _desiredState.flags & ~(HOST_STATE_FILTER_PRE | HOST_STATE_FILTER_HIGH | HOST_STATE_FILTER_LOW)
+            if emphasis { flags |= HOST_STATE_FILTER_PRE }
             if highpass { flags |= HOST_STATE_FILTER_LOW }
             if lowpass  { flags |= HOST_STATE_FILTER_HIGH }
             updateDesiredState { $0.flags = flags }
         }
     }
 
-    /// SA818 de-emphasis strips the 3.5–4 kHz noise the firmware soft squelch
-    /// keys on, so squelch never closes. Clears a FILTER_PRE persisted in
-    /// firmware NVS by older app builds.
-    func disableHardwareDeemphasis() {
-        setDesiredFlag(HOST_STATE_FILTER_PRE, false)
+    /// Monitor: hold squelch open until switched off.
+    func setMonitor(_ on: Bool) {
+        setDesiredFlag(HOST_STATE_SQ_OPEN_OVERRIDE, on)
     }
 
     func setHighPower(_ isHighPower: Bool) {
@@ -229,28 +294,48 @@ nonisolated final class RadioModuleController: @unchecked Sendable {
 
     // MARK: - Firmware device state (UI reads)
 
-    func updateDeviceState(_ state: DeviceStateFrame) {
+    /// Feeds a status frame. Handle the returned events after this returns;
+    /// the send callback may already have run under the lock.
+    @discardableResult
+    func updateDeviceState(_ state: DeviceStateFrame) -> [Event] {
         withLock {
-            lastPhysPttDown = isPhysPttDown
             lastDeviceState = state
-            var adopted = false
-            if isDeviceStateInSync(state, with: lastDesiredStateSent) {
-                _appliedStateInSync = true
-            } else if let lastSent = lastDesiredStateSent, state.appliedSequence > lastSent.sequence {
-                _desiredState = desiredBaseline(from: state, clearingRuntimeRequests: false)
-                lastDesiredStateSent = _desiredState
-                _appliedStateInSync = true
-                adopted = true
-            } else {
-                _appliedStateInSync = false
+            if state.radioModuleStatus == RADIO_STATUS_FOUND { moduleFound = true }
+            // Half a batch of UI writes is in; judge the next frame instead.
+            guard updateDepth == 0, let lastSent = lastDesiredStateSent else {
+                _appliedStateInSync = isDeviceStateInSync(state, with: lastDesiredStateSent)
+                return []
             }
-            if _appliedStateInSync {
-                desiredStateRetries = 0
+            let wasKeyed = isPttRequested
+            var events: [Event] = []
+            _appliedStateInSync = false
+
+            if state.appliedSequence > lastSent.sequence {
+                adopt(state)
+            } else if state.appliedSequence < lastSent.sequence {
+                if state.lastError == 0 {
+                    if now() - lastSendAt >= Self.lostFrameTimeout { resendLastState() }
+                } else if let event = recoverFromRefusedConfig(lastSent) {
+                    events.append(event)
+                }
+            } else if state.lastError != 0 {
+                clearStaleError()
+            } else if isDeviceStateContentInSync(state, with: lastSent) {
+                _appliedStateInSync = true
+                lastGoodState = lastSent
+                raceAdoptions = 0
+                resetRecovery()
             } else {
-                retryDesiredStateIfNeeded()
+                raceAdoptions += 1
+                adopt(state)
             }
-            // Adopted firmware flags may carry a TX_ALLOWED this tune doesn't earn.
-            if adopted { updateDesiredState { _ in } }
+
+            let released = wasKeyed && !isPttRequested
+            if released, events.isEmpty { events.append(.pttReleased) }
+            // The transport stops the mic on the frame that drops PTT, so one
+            // has to go out even when the radio already agrees.
+            sendDesiredStateIfChanged(force: released && _appliedStateInSync)
+            return events
         }
     }
 
@@ -268,7 +353,17 @@ nonisolated final class RadioModuleController: @unchecked Sendable {
 
     var isHighPowerEnabled: Bool { hasDesiredFlag(HOST_STATE_HIGH_POWER) }
     var isTxAllowed: Bool { hasDesiredFlag(HOST_STATE_TX_ALLOWED) }
-    var desiredSquelch: UInt8 { withLock { _desiredState.squelch } }
+    /// The host wants the transmitter keyed for voice.
+    var isPttRequested: Bool { hasDesiredFlag(HOST_STATE_PTT_REQUESTED) }
+    /// The radio is keyed because of the current voice PTT, not an older
+    /// frame or a packet.
+    var isVoiceTxActive: Bool {
+        withLock {
+            guard let pttSequence, let state = lastDeviceState else { return false }
+            return state.appliedSequence >= pttSequence && (state.flags & DEVICE_STATE_TX_ACTIVE) != 0
+        }
+    }
+    var desiredSquelch: UInt8 { withLock { deferredSquelch ?? _desiredState.squelch } }
     var desiredBandwidth: UInt8 { withLock { _desiredState.bw } }
 
     /// Band check for a TX frequency other than the desired one (e.g. an
@@ -277,12 +372,36 @@ nonisolated final class RadioModuleController: @unchecked Sendable {
         withLock { canTransmit(onFrequency: freq, bandwidth: _desiredState.bw) }
     }
 
-    var isPhysPttDown: Bool { hasDeviceFlag(DEVICE_STATE_PHYS_PTT_DOWN) }
+    /// Channel to stamp on an outgoing packet.
+    enum Ax25Route: Equatable {
+        /// Carries its own simplex channel (COMMAND_HOST_TX_AX25).
+        case onChannel(freq: Float, bw: UInt8, ctcssTx: UInt8)
+        /// Whatever the radio is tuned to (KISS DATA).
+        case current
+    }
+
+    /// Where a packet may go out, or nil when it must not. The only band check
+    /// `.onChannel` packets get: firmware sends them without looking at
+    /// TX_ALLOWED. `simplexFrequency` nil means the current channel, pinned
+    /// when it is simplex so a later retune can't take the packet with it.
+    func ax25Route(simplexFrequency: Float?) -> Ax25Route? {
+        withLock {
+            guard moduleFound, firmwareInfo != nil else { return nil }
+            let state = _desiredState
+            if let freq = simplexFrequency {
+                return canTransmit(onFrequency: freq, bandwidth: state.bw)
+                    ? .onChannel(freq: freq, bw: state.bw, ctcssTx: 0) : nil
+            }
+            guard (state.flags & HOST_STATE_TX_ALLOWED) != 0 else { return nil }
+            return state.freqTx == state.freqRx
+                ? .onChannel(freq: state.freqTx, bw: state.bw, ctcssTx: state.ctcssTx) : .current
+        }
+    }
+
     var isSquelched: Bool { hasDeviceFlag(DEVICE_STATE_SQUELCHED) }
 
-    var didPhysPttChange: Bool {
-        withLock { lastPhysPttDown != isPhysPttDown }
-    }
+    /// The firmware can talk to its radio module.
+    var isModuleFound: Bool { withLock { moduleFound } }
 
     // MARK: - Firmware metadata (from HELLO)
 
@@ -304,11 +423,7 @@ nonisolated final class RadioModuleController: @unchecked Sendable {
     }
 
     var hasHighLowPowerSwitch: Bool {
-        withLock { firmwareInfo.map { ($0.features & 0x01) != 0 } ?? false }
-    }
-
-    var hasPhysPttButton: Bool {
-        withLock { firmwareInfo.map { ($0.features & 0x02) != 0 } ?? false }
+        withLock { firmwareInfo.map { ($0.features & FEATURE_HL_POWER) != 0 } ?? false }
     }
 
     var hasFreeDv2400b: Bool {
@@ -385,6 +500,8 @@ nonisolated final class RadioModuleController: @unchecked Sendable {
                     state.flags |= HOST_STATE_RADIO_CONFIG_VALID
                 }
             }
+            // Picking the refused channel again is a retry.
+            if gaveUp, updateDepth == 0 { sendDesiredStateIfChanged(force: true) }
         }
     }
 
@@ -406,6 +523,13 @@ nonisolated final class RadioModuleController: @unchecked Sendable {
         var next = _desiredState
         change(&next)
         applyTxPolicy(&next)
+        if (next.flags & HOST_STATE_PTT_REQUESTED) == 0, deferredSquelch != nil || deferredBandwidth != nil {
+            if let deferredSquelch { next.squelch = deferredSquelch }
+            if let deferredBandwidth { next.bw = deferredBandwidth }
+            deferredSquelch = nil
+            deferredBandwidth = nil
+            applyTxPolicy(&next)
+        }
         if next != _desiredState {
             _desiredState = next
             sendDesiredStateIfChanged()
@@ -446,12 +570,89 @@ nonisolated final class RadioModuleController: @unchecked Sendable {
         withLock { lastDeviceState.map { ($0.flags & flag) != 0 } ?? false }
     }
 
-    private func sendDesiredStateIfChanged() {
-        guard updateDepth == 0, let send, transportReady else { return }
-        guard _desiredState != lastDesiredStateSent else { return }
-        // Firmware retries a failed SA818 group command forever, and the
-        // module rejects out-of-range frequencies, so one would hang the
-        // radio. Drop the whole change (a partial one could pair a new RX
+    // MARK: - Sync recovery
+
+    private func resetRecovery() {
+        failureResends = 0
+        gaveUp = false
+        staleErrorSince = nil
+    }
+
+    // Takes over the radio's own state (never PTT), keeping this host's
+    // session requests. If the radio keeps disagreeing with those, let go.
+    private func adopt(_ state: DeviceStateFrame) {
+        let session = _desiredState.flags & Self.sessionFlags
+        _desiredState = desiredBaseline(from: state, clearingRuntimeRequests: false)
+        lastDesiredStateSent = _desiredState
+        lastGoodState = _desiredState
+        pttSequence = nil
+        _appliedStateInSync = true
+        resetRecovery()
+        updateDesiredState { next in
+            if raceAdoptions <= Self.maxDesiredStateRetries {
+                next.flags = next.flags & ~Self.sessionFlags | session
+            }
+        }
+    }
+
+    // The module refused `lastSent`: ask again a few times, then go back to
+    // the last channel that worked.
+    private func recoverFromRefusedConfig(_ lastSent: HostDesiredState) -> Event? {
+        guard !gaveUp, _desiredState == lastSent,
+              now() - lastSendAt >= Self.failureRetryInterval else { return nil }
+        if failureResends < Self.maxDesiredStateRetries {
+            failureResends += 1
+            resendLastState()
+            return nil
+        }
+        gaveUp = true
+        _desiredState.flags &= ~HOST_STATE_PTT_REQUESTED
+        guard let good = lastGoodState, !hasSameChannel(good, lastSent) else {
+            sendDesiredStateIfChanged(recovering: true)  // only if PTT was on
+            return .moduleNotResponding
+        }
+        _desiredState.bw = good.bw
+        _desiredState.freqTx = good.freqTx
+        _desiredState.freqRx = good.freqRx
+        _desiredState.ctcssTx = good.ctcssTx
+        _desiredState.ctcssRx = good.ctcssRx
+        _desiredState.squelch = good.squelch
+        _desiredState.memoryId = good.memoryId
+        // The refused memory may have switched the voice mode too.
+        _desiredState.flags = (_desiredState.flags & ~HOST_STATE_FREEDV_2400B)
+            | (good.flags & HOST_STATE_FREEDV_2400B)
+        deferredSquelch = nil
+        deferredBandwidth = nil
+        applyTxPolicy(&_desiredState)
+        sendDesiredStateIfChanged()
+        return .tuneFailed(lastSent.freqRx)
+    }
+
+    private func hasSameChannel(_ a: HostDesiredState, _ b: HostDesiredState) -> Bool {
+        a.bw == b.bw && a.freqTx == b.freqTx && a.freqRx == b.freqRx
+            && a.ctcssTx == b.ctcssTx && a.ctcssRx == b.ctcssRx
+            && a.squelch == b.squelch && a.memoryId == b.memoryId
+    }
+
+    // Everything sent is applied, so the error belongs to something else (a
+    // packet's own channel). A new sequence makes firmware re-check and clear it.
+    private func clearStaleError() {
+        guard let since = staleErrorSince else { staleErrorSince = now(); return }
+        guard now() - since >= Self.staleErrorTimeout,
+              failureResends < Self.maxDesiredStateRetries else { return }
+        failureResends += 1
+        staleErrorSince = now()
+        sendDesiredStateIfChanged(force: true, recovering: true)
+    }
+
+    // `force` sends even without a change; `recovering` keeps the retry
+    // budget, which any other new frame starts over.
+    private func sendDesiredStateIfChanged(force: Bool = false, recovering: Bool = false) {
+        guard updateDepth == 0, let send, transportReady, moduleFound else { return }
+        guard force || _desiredState != lastDesiredStateSent else { return }
+        // FW 19 (tag v2.1.0.1) retries a refused SA818 group command forever,
+        // and the module refuses out-of-range frequencies, so one would hang
+        // the radio. Drop the whole change (a partial one could pair a new RX
         // with a stale TX frequency).
         guard isConfigTunable(_desiredState) else {
             if let lastDesiredStateSent { _desiredState = lastDesiredStateSent }
@@ -459,18 +660,23 @@ nonisolated final class RadioModuleController: @unchecked Sendable {
         }
         let appliedSequence = lastDeviceState?.appliedSequence ?? _desiredState.sequence
         _desiredState.sequence = max(_desiredState.sequence, appliedSequence) &+ 1
+        if !isPttRequested {
+            pttSequence = nil
+        } else if pttSequence == nil {
+            pttSequence = _desiredState.sequence
+        }
         lastDesiredStateSent = _desiredState
-        desiredStateRetries = 0
+        lastSendAt = now()
         _appliedStateInSync = false
+        if !recovering { resetRecovery() }
         send(_desiredState)
     }
 
-    private func retryDesiredStateIfNeeded() {
-        guard let send, transportReady,
-              let lastSent = lastDesiredStateSent, _desiredState == lastSent,
-              desiredStateRetries < Self.maxDesiredStateRetries
-        else { return }
-        desiredStateRetries += 1
+    // Same sequence, so firmware ignores it if the first copy did arrive.
+    private func resendLastState() {
+        guard let send, transportReady, moduleFound,
+              let lastSent = lastDesiredStateSent, _desiredState == lastSent else { return }
+        lastSendAt = now()
         send(lastSent)
     }
 }

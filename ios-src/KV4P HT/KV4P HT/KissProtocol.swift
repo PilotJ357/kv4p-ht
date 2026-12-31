@@ -10,6 +10,10 @@ nonisolated let KISS_TFESC: UInt8 = 0xDD
 nonisolated let KV4P_VENDOR_PREFIX:    [UInt8] = [0x4B, 0x56, 0x34, 0x50]
 nonisolated let KV4P_PROTOCOL_VERSION: UInt8   = 0x01
 
+/// Oldest firmware this app works with. BLEManager drops the link to anything
+/// older and says how to update.
+nonisolated let MIN_FIRMWARE_VERSION: UInt16 = 19
+
 // DesiredState flag bits
 nonisolated let HOST_STATE_RADIO_CONFIG_VALID:    UInt16 = 1 << 0
 nonisolated let HOST_STATE_PTT_REQUESTED:         UInt16 = 1 << 1
@@ -25,14 +29,23 @@ nonisolated let HOST_STATE_ENABLE_STATUS_REPORTS: UInt16 = 1 << 12
 // 1300 frames via vendor command 0x0E. Global (not per-channel), not
 // persisted by firmware.
 nonisolated let HOST_STATE_FREEDV_2400B:          UInt16 = 1 << 13
+// Monitor: hold squelch open regardless of level or tone. Per session, not
+// persisted by firmware.
+nonisolated let HOST_STATE_SQ_OPEN_OVERRIDE:      UInt16 = 1 << 15
 
 // HELLO feature bits
-nonisolated let FEATURE_FREEDV_2400B: UInt8 = 1 << 3
+nonisolated let FEATURE_HL_POWER:       UInt8 = 1 << 0
+nonisolated let FEATURE_PHYS_PTT:       UInt8 = 1 << 1
+nonisolated let FEATURE_FREEDV_2400B:   UInt8 = 1 << 3
+// NVS_MISSING only means something when HAS_NVS_STATUS is also set.
+nonisolated let FEATURE_HAS_NVS_STATUS: UInt8 = 1 << 5
+nonisolated let FEATURE_NVS_MISSING:    UInt8 = 1 << 6
 
 // DeviceState-only flag bits (reported by firmware)
 nonisolated let DEVICE_STATE_PHYS_PTT_DOWN:       UInt16 = 1 << 8
 nonisolated let DEVICE_STATE_TX_ACTIVE:           UInt16 = 1 << 9
 nonisolated let DEVICE_STATE_SQUELCHED:           UInt16 = 1 << 10
+nonisolated let DEVICE_STATE_PHYS_PTT2_DOWN:      UInt16 = 1 << 14
 
 // DRA818/SA818 bandwidth byte values (match firmware)
 nonisolated let DRA818_25K:  UInt8 = 0x01
@@ -73,6 +86,13 @@ nonisolated struct HelloFrame {
     let maxFreq: Float        // MHz
     let features: UInt8
     let deviceState: DeviceStateFrame
+    var deviceName: String? = nil  // e.g. "kv4p-vhf-1A2B3C"
+
+    /// The board booted without a saved hardware configuration. Normal on V1
+    /// boards, which work fine without one.
+    var isHardwareConfigMissing: Bool {
+        features & FEATURE_HAS_NVS_STATUS != 0 && features & FEATURE_NVS_MISSING != 0
+    }
 }
 
 nonisolated struct DeviceStateFrame {
@@ -163,7 +183,8 @@ nonisolated func buildKv4pVendorFrame(command: UInt8, payload: Data) -> Data {
 }
 
 // KISS DATA frame (port 0, cmd 0): raw AX.25 bytes for the firmware's AFSK
-// modem to transmit. The firmware self-keys PTT (TX_ALLOWED flag required).
+// modem to transmit on the applied channel. The firmware self-keys PTT and
+// drops the frame unless TX_ALLOWED is set.
 nonisolated func buildKissDataFrame(_ ax25: Data) -> Data {
     Data([KISS_FEND, 0x00]) + kissEscape(ax25) + Data([KISS_FEND])
 }
@@ -172,6 +193,8 @@ nonisolated func buildKissDataFrame(_ ax25: Data) -> Data {
 // [float freqTx, uint8 bw, uint8 ctcssTx]. Firmware tunes to that channel
 // for carrier sense and TX, then restores the normal radio config itself,
 // so a frame held by CSMA can never go out on a later-tuned frequency.
+// Firmware does not check TX_ALLOWED for these: the host must vet the
+// channel (RadioModuleController.ax25Route).
 nonisolated func buildAx25TxOverrideFrame(
     _ ax25: Data, freqTx: Float, bw: UInt8, ctcssTx: UInt8
 ) -> Data {
@@ -207,9 +230,24 @@ nonisolated func parseHello(_ data: Data) -> HelloFrame? {
             minFreq: minF,
             maxFreq: maxF,
             features: feat,
-            deviceState: ds
+            deviceState: ds,
+            deviceName: parseHelloName(ptr)
         )
     }
+}
+
+// uint8 length (1...24) + UTF-8 name, no terminator, after the fixed 43 bytes.
+private nonisolated func parseHelloName(_ ptr: UnsafeRawBufferPointer) -> String? {
+    guard ptr.count > 43 else { return nil }
+    let n = Int(ptr[43])
+    guard (1...24).contains(n), ptr.count >= 44 + n else { return nil }
+    return String(bytes: ptr[44..<(44 + n)], encoding: .utf8)
+}
+
+/// Firmware version from a HELLO this app may not otherwise be able to parse.
+nonisolated func parseHelloVersion(_ data: Data) -> UInt16? {
+    guard data.count >= 2 else { return nil }
+    return data.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 0, as: UInt16.self).littleEndian }
 }
 
 nonisolated func parseDeviceState(_ data: Data) -> DeviceStateFrame? {
@@ -242,19 +280,55 @@ nonisolated func parseDeviceStateAt(_ ptr: UnsafeRawBufferPointer, offset: Int) 
 
 // Transport-level send window mirroring Android's Protocol.Sender flow
 // control: the window counts encoded wire bytes the firmware has granted.
-// Frames that don't fit are queued (in order) until the firmware enlarges
-// the window via COMMAND_WINDOW_UPDATE (0x09). Not thread-safe — confine
-// to a single queue (BLEManager uses bleQueue).
+// Frames that don't fit are queued until the firmware enlarges the window via
+// COMMAND_WINDOW_UPDATE (0x09).
+//
+// Control frames (desired state, AX.25) keep their order and go ahead of
+// queued TX audio, so an unkey never waits behind speech. Audio waiting longer
+// than `maxQueuedAudio` is dropped oldest-first: late speech is worthless.
+// Frames are written in link-sized chunks, only while the link takes them, and
+// a frame that has started always finishes before the next one.
+//
+// Not thread-safe: confine to a single queue (BLEManager uses bleQueue).
 nonisolated final class FlowControlGate {
     static let defaultWindow = 1024
+    static let maxQueuedAudio: TimeInterval = 0.5
 
     private(set) var window: Int = FlowControlGate.defaultWindow
-    private(set) var pending: [Data] = []
+    private var fullWindow = FlowControlGate.defaultWindow
+    private var control: [Data] = []
+    private var audio: [(frame: Data, duration: TimeInterval)] = []
+    private var current: (frame: Data, offset: Int)?
+
+    /// Writes one chunk to the link.
     var onSend: ((Data) -> Void)?
+    /// Whether the link takes another write now. Call `resume()` once it does.
+    var canSend: () -> Bool = { true }
+    var chunkSize: () -> Int = { .max }
+
+    /// Frames not started yet, in send order.
+    var pending: [Data] { control + audio.map(\.frame) }
+
+    /// A frame is waiting for the firmware to grant window.
+    var isWindowBlocked: Bool {
+        guard current == nil, let next = control.first ?? audio.first?.frame else { return false }
+        return next.count > window
+    }
 
     func setWindow(_ size: Int) {
         window = size
+        fullWindow = size
         drain()
+    }
+
+    /// Call when nothing has moved for a while. Firmware has read everything
+    /// by then, so window still missing was lost with a dropped update.
+    /// Returns true if some was.
+    @discardableResult
+    func restoreWindowIfIdle() -> Bool {
+        guard current == nil, control.isEmpty, audio.isEmpty, window < fullWindow else { return false }
+        window = fullWindow
+        return true
     }
 
     func enlargeWindow(by size: Int) {
@@ -263,20 +337,48 @@ nonisolated final class FlowControlGate {
     }
 
     func submit(_ frame: Data) {
-        pending.append(frame)
+        control.append(frame)
         drain()
     }
 
+    func submitAudio(_ frame: Data, duration: TimeInterval) {
+        audio.append((frame, duration))
+        drain()
+        var queued = audio.reduce(0) { $0 + $1.duration }
+        while queued > Self.maxQueuedAudio, audio.count > 1 {
+            queued -= audio.removeFirst().duration
+        }
+    }
+
+    func dropAudio() {
+        audio.removeAll()
+    }
+
+    func resume() { drain() }
+
     func reset() {
         window = Self.defaultWindow
-        pending.removeAll()
+        fullWindow = Self.defaultWindow
+        control.removeAll()
+        audio.removeAll()
+        current = nil
     }
 
     private func drain() {
-        while let next = pending.first, next.count <= window {
-            pending.removeFirst()
-            window -= next.count
-            onSend?(next)
+        while true {
+            if current == nil {
+                guard let next = control.first ?? audio.first?.frame, next.count <= window else { return }
+                if control.isEmpty { audio.removeFirst() } else { control.removeFirst() }
+                window -= next.count
+                current = (next, 0)
+            }
+            while let (frame, offset) = current, offset < frame.count {
+                guard canSend() else { return }
+                let end = min(offset + min(max(chunkSize(), 1), frame.count), frame.count)
+                current?.offset = end
+                onSend?(offset == 0 && end == frame.count ? frame : frame.subdata(in: offset..<end))
+            }
+            current = nil
         }
     }
 }
@@ -314,4 +416,29 @@ nonisolated class KissParser {
         guard kissPort == 0 else { return nil }
         return (kissCmd, kissUnescape(raw.dropFirst()))
     }
+}
+
+/// Packs several ADPCM blocks into one 0x0C command so voice needs fewer BLE
+/// writes, which matters while a Bluetooth headset shares the phone's radio.
+/// Always whole blocks: v2.1.0.1 loses sync for good on a partial one.
+nonisolated struct TxAudioBatcher {
+    static let blockSize = 128
+    private var pending = Data()
+
+    /// Blocks that fit one write of `writeLength` bytes, up to 3 (47 ms).
+    /// Same rule as the Android app.
+    static func blocks(forWriteLength writeLength: Int) -> Int {
+        min(max(writeLength / 150, 1), 3)
+    }
+
+    /// Returns a payload once `blocks` blocks are waiting.
+    mutating func add(_ block: Data, blocks: Int) -> Data? {
+        guard block.count == Self.blockSize else { return nil }
+        pending.append(block)
+        guard pending.count >= blocks * Self.blockSize else { return nil }
+        defer { pending = Data() }
+        return pending
+    }
+
+    mutating func reset() { pending = Data() }
 }
