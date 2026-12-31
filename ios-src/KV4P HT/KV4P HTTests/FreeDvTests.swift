@@ -17,7 +17,7 @@ private func readyController(features: UInt8) -> (RadioModuleController, SentFra
     let sent = SentFrames()
     controller.attachTransport { sent.frames.append($0) }
     controller.seedFirmwareInfo(HelloFrame(
-        firmwareVersion: 17, radioModuleFound: true, windowSize: 1024, rfModuleType: 0,
+        firmwareVersion: 19, radioModuleFound: true, windowSize: 1024, rfModuleType: 0,
         minFreq: 134, maxFreq: 174, features: features, deviceState: ds))
     controller.seedFromDeviceState(ds)
     controller.markTransportReady()

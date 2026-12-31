@@ -12,13 +12,16 @@ struct DevicePickerView: View {
     @State private var hasScanned = false
     // Set once a scan has run a while with nothing in range.
     @State private var scanIsSlow = false
+    // Set once a connect has been pending a while; iOS never times one out.
+    @State private var connectIsSlow = false
 
     // What the radio list area shows. The empty states are mutually exclusive
     // and tied to the BLE state, so none lingers once a connect is under way.
-    private enum Phase { case unavailable, invite, searching, noneFound, devices, linking }
+    private enum Phase { case unavailable, outdated(OutdatedRadio), invite, searching, noneFound, devices, linking }
 
     private var phase: Phase {
         if ble.bleUnavailable { return .unavailable }
+        if let radio = ble.outdatedRadio { return .outdated(radio) }
         if !ble.discoveredDevices.isEmpty { return .devices }
         switch ble.bleState {
         case .scanning:                       return .searching
@@ -39,6 +42,7 @@ struct DevicePickerView: View {
     }
 
     private var scanning: Bool { ble.bleState == .scanning }
+    private var connecting: Bool { ble.bleState == .connecting && !ble.isDemo }
 
     // Demo row stays available unless a real radio holds (or is reaching for) the link.
     private var showDemo: Bool {
@@ -50,6 +54,11 @@ struct DevicePickerView: View {
     // Label color on a prominent button: white, except Night where white would
     // break dark adaptation.
     private var onTint: Color { t.mode == .night ? t.bg : .white }
+
+    static let firmwareURL = URL(string: "https://kv4p.com/firmware.html")!
+    // Firmware turns Bluetooth off for good once a USB host talks to it.
+    private static let slowConnectHint =
+        "No answer yet. The radio may be off or out of range. If it was used over USB, turn it off and on: USB turns its Bluetooth off."
 
     private func scan() {
         ble.stopScan()
@@ -77,12 +86,12 @@ struct DevicePickerView: View {
                 .listRowBackground(t.surface)
             }
 
-            if ble.bleState == .ready || ble.bleState == .connected {
+            if ble.bleState == .ready || ble.bleState == .connected || connecting {
                 Section {
                     Button(role: .destructive) {
                         ble.disconnect()
                     } label: {
-                        Text("Disconnect")
+                        Text(connecting ? "Cancel" : "Disconnect")
                             .fontWeight(.semibold)
                             .foregroundStyle(t.red)
                             .frame(maxWidth: .infinity)
@@ -111,7 +120,7 @@ struct DevicePickerView: View {
                         Label("Scan Again", systemImage: "arrow.clockwise")
                     }
                 }
-                .disabled(ble.isDemo || ble.bleState == .connecting || ble.bleState == .connected)
+                .disabled(ble.isDemo || (ble.bleState != .idle && ble.bleState != .scanning))
             }
         }
         .task {
@@ -120,7 +129,9 @@ struct DevicePickerView: View {
             // launch, Bluetooth permission prompt) and startScan() silently
             // no-ops until it is, so retry briefly instead of idling.
             for _ in 0..<20 {
-                guard ble.bleState == .idle, !hasScanned, !Task.isCancelled else { break }
+                // Scanning would clear the "update required" message.
+                guard ble.bleState == .idle, ble.outdatedRadio == nil,
+                      !hasScanned, !Task.isCancelled else { break }
                 ble.startScan()
                 do { try await Task.sleep(for: .milliseconds(500)) } catch { break }
             }
@@ -131,6 +142,12 @@ struct DevicePickerView: View {
             hasScanned = true
             do { try await Task.sleep(for: .seconds(10)) } catch { return }
             scanIsSlow = true
+        }
+        .task(id: connecting) {
+            connectIsSlow = false
+            guard connecting else { return }
+            do { try await Task.sleep(for: .seconds(15)) } catch { return }
+            connectIsSlow = true
         }
         .onChange(of: ble.bleState) { _, state in
             if state == .ready { dismiss() }
@@ -164,6 +181,19 @@ struct DevicePickerView: View {
                 .font(.subheadline)
                 .foregroundStyle(t.label2)
                 .textCase(nil)
+            } footer: {
+                if connectIsSlow { Text(Self.slowConnectHint).foregroundStyle(t.label2) }
+            }
+
+        case .outdated(let radio):
+            stateSection(title: "Radio update required",
+                         message: "\(radio.name) runs firmware \(radio.firmwareVersion). This app needs firmware \(MIN_FIRMWARE_VERSION) or newer.\n\nPlug the radio into a computer with USB and open the updater at kv4p.com. Then turn the radio off and on and scan again.") {
+                Image(systemName: "arrow.down.circle")
+                    .foregroundStyle(t.amber)
+            } actions: {
+                Link("Open Updater Page", destination: Self.firmwareURL)
+                    .foregroundStyle(t.accent)
+                scanButton("Scan Again")
             }
 
         case .unavailable:
@@ -200,7 +230,13 @@ struct DevicePickerView: View {
             }
 
         case .linking:
-            EmptyView()
+            if connecting {
+                stateSection(title: "Connecting to \(ble.radioName ?? "your radio")…",
+                             message: connectIsSlow ? Self.slowConnectHint
+                                 : "It connects as soon as the radio is on and in range.") {
+                    ProgressView().controlSize(.large).tint(t.accent)
+                }
+            }
         }
     }
 

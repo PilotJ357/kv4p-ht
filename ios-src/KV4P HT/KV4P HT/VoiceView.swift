@@ -37,6 +37,7 @@ struct VoiceView: View {
             DeviceStrip(
                 connected: store.ble.bleState == .ready,
                 demo: store.ble.isDemo,
+                label: store.ble.radioName ?? "KV4P BLE",
                 action: { showDevicePicker = true }
             )
             .dynamicTypeSize(...typeCap)
@@ -111,7 +112,11 @@ struct VoiceView: View {
         .onAppear {
             if store.ble.bleState == .idle { showDevicePicker = true }
         }
-        .onChange(of: store.isSquelched) { _, _ in
+        .onChange(of: store.ble.outdatedRadio) { _, outdated in
+            // The picker explains it; it's normally open already.
+            if outdated != nil { showDevicePicker = true }
+        }
+        .onChange(of: store.isReceivingSignal) { _, _ in
             store.checkSquelchTransition()
         }
         .onChange(of: store.ble.bleState) { _, state in
@@ -152,7 +157,7 @@ private struct VFOBody: View {
 
     var body: some View {
         // Memory match supplies only name/description; freq, offset, and
-        // tone always display firmware-applied state.
+        // tone always show the channel PTT transmits on.
         let matched = store.memory(for: store.currentFreq)
         // Band from HELLO (0 = VHF, else UHF); empty until the module reports.
         let band = store.ble.hello.map { $0.rfModuleType == 0 ? "VHF" : "UHF" } ?? ""
@@ -192,22 +197,16 @@ private struct RadioStage: View {
     private var compact: Bool { layout == .compact }
 
     @GestureState private var pttDown = false
-    @State private var stickyPttActive = false
-    // Hold-to-talk press that actually requested PTT (passed the gate).
-    @State private var holdKeyed = false
+    @GestureState private var monitorDown = false
     @State private var showNumpad = false
     @State private var showOffsetTone = false
     @State private var showLicenseAck = false
 
     // Applied state (firmware DeviceState) drives the badge, frequency color,
-    // and S-meter (RSSI in RX, TX audio level in TX); local request state only
-    // drives the PTT button visual.
+    // and S-meter (RSSI in RX, TX audio level in TX). The PTT button shows the
+    // store's PTT, so it also follows the buttons on the radio.
     private var rxState: RadioRxState {
         store.rxMode
-    }
-
-    private var pttRequested: Bool {
-        pttDown || (store.stickyPTT && stickyPttActive)
     }
 
     private var txApplied: Bool {
@@ -215,7 +214,7 @@ private struct RadioStage: View {
     }
 
     private var txBlocked: Bool {
-        store.isTxOutOfBand
+        store.isTxBlocked
     }
 
     private var micDenied: Bool {
@@ -228,25 +227,14 @@ private struct RadioStage: View {
         return modeLabel.isEmpty ? nil : modeLabel
     }
 
-    private var showReleaseNotice: Binding<Bool> {
-        Binding(get: { store.pttReleaseNotice != nil },
-                set: { if !$0 { store.pttReleaseNotice = nil } })
-    }
-
-    private func sendPTT(_ on: Bool) {
-        store.sendRadioState(freq: Float(freq) ?? 146.52, ptt: on)
-    }
-
-    // Runs the gate for a press that would key. Returns true if PTT went out.
-    private func keyIfAllowed() -> Bool {
+    private func keyIfAllowed() {
         switch store.voicePTTGate {
-        case .key:             sendPTT(true); return true
+        case .key:             store.pressPTT(.screen)
         case .needsLicenseAck: showLicenseAck = true
         case .requestMic:      store.requestMicPermission()
         case .micDenied:       openAppSettings()
         case .outOfBand:       break
         }
-        return false
     }
 
     private func openAppSettings() {
@@ -288,22 +276,12 @@ private struct RadioStage: View {
             }
         }
         .padding(.bottom, 8)
-        // The controller already dropped PTT for the out-of-band tune; unlatch
-        // sticky PTT so it doesn't show ON AIR or carry over once back in band.
-        .onChange(of: txBlocked) { _, blocked in
-            if blocked { stickyPttActive = false }
-        }
-        // The store dropped PTT itself (TX time-out or backgrounding).
-        .onChange(of: store.pttForcedReleaseCount) { _, _ in
-            stickyPttActive = false
-            holdKeyed = false
+        // Leaving mid-hold can cancel the gestures without an end.
+        .onDisappear {
+            store.stopMonitor(.screen)
+            if !store.stickyPTT { store.releasePTT(.screen) }
         }
         .sensoryFeedback(.warning, trigger: store.txTimeoutRemaining != nil) { _, warning in warning }
-        .alert("Transmit stopped", isPresented: showReleaseNotice) {
-            Button("OK", role: .cancel) {}
-        } message: {
-            Text(store.pttReleaseNotice ?? "")
-        }
         .alert("Amateur radio license required", isPresented: $showLicenseAck) {
             Button("I'm Licensed") { store.txLicenseAcknowledged = true }
             Button("Cancel", role: .cancel) {}
@@ -420,37 +398,31 @@ private struct RadioStage: View {
         .padding(.bottom, compact ? 6 : 8)
     }
 
+    private var pttButton: some View {
+        PTTButton(isDown: store.voicePTTKeyed, waiting: !store.isOnAir,
+                  rxOnly: txBlocked, noMic: micDenied, diameter: compact ? 136 : 168)
+    }
+
     private var pttControl: some View {
         VStack(spacing: 8) {
             if store.stickyPTT {
-                PTTButton(isDown: stickyPttActive, rxOnly: txBlocked, noMic: micDenied,
-                          diameter: compact ? 136 : 168)
+                pttButton
                     .onTapGesture {
                         guard !txBlocked else { return }
-                        if stickyPttActive {
-                            stickyPttActive = false
-                            sendPTT(false)
-                        } else {
-                            stickyPttActive = keyIfAllowed()
-                        }
+                        if store.voicePTTKeyed { store.releasePTT(.screen) } else { keyIfAllowed() }
                     }
             } else {
-                PTTButton(isDown: holdKeyed, rxOnly: txBlocked, noMic: micDenied,
-                          diameter: compact ? 136 : 168)
+                pttButton
                     .gesture(
                         LongPressGesture(minimumDuration: 0.01)
                             .sequenced(before: DragGesture(minimumDistance: 0))
                             .updating($pttDown) { _, state, _ in state = true }
-                            .onEnded { _ in sendPTT(false) }
+                            .onEnded { _ in store.releasePTT(.screen) }
                     )
-                    .allowsHitTesting(!txBlocked)
+                    // Never while held: losing the touch would skip the release.
+                    .allowsHitTesting(!txBlocked || pttDown)
                     .onChange(of: pttDown) { _, down in
-                        if down {
-                            holdKeyed = keyIfAllowed()
-                        } else {
-                            holdKeyed = false
-                            sendPTT(false)
-                        }
+                        if down { keyIfAllowed() } else { store.releasePTT(.screen) }
                     }
             }
             if let message = store.rxOnlyMessage {
@@ -509,12 +481,38 @@ private struct RadioStage: View {
             SliderRow(title: "Squelch", icon: "dial.medium.fill", tint: t.amber) {
                 SquelchSlider(store: store)
             } trailing: {
-                Text("Level \(store.squelch)")
-                    .font(.subheadline.monospacedDigit())
-                    .foregroundStyle(t.label2)
-                    .accessibilityHidden(true)
+                HStack(spacing: 10) {
+                    Text("Level \(store.squelch)")
+                        .font(.subheadline.monospacedDigit())
+                        .foregroundStyle(t.label2)
+                        .accessibilityHidden(true)
+                    monitorButton
+                }
             }
         }
+    }
+
+    // Hold to force squelch open and hear what's under it.
+    private var monitorButton: some View {
+        let enabled = store.ble.bleState == .ready && !store.isModuleMissing && !store.voicePTTKeyed
+        return Text("Monitor")
+            .font(.footnote.weight(.semibold))
+            .foregroundStyle(store.isMonitoring ? (t.mode == .night ? t.bg : .black) : enabled ? t.label : t.label3)
+            .padding(.horizontal, 12)
+            .frame(height: 28)
+            .background(store.isMonitoring ? t.amber : t.fill, in: .capsule)
+            // The row is short; reach above and below it for the finger.
+            .contentShape(Rectangle().inset(by: -8))
+            .gesture(DragGesture(minimumDistance: 0).updating($monitorDown) { _, state, _ in state = true })
+            .allowsHitTesting(enabled || store.isMonitoring)
+            .onChange(of: monitorDown) { _, down in
+                if down { store.startMonitor(.screen) } else { store.stopMonitor(.screen) }
+            }
+            .accessibilityLabel("Monitor")
+            .accessibilityValue(store.isMonitoring ? "On" : "Off")
+            .accessibilityHint("Opens squelch. Double-tap to switch on or off.")
+            .accessibilityAddTraits(.isButton)
+            .accessibilityAction { store.isMonitoring ? store.stopMonitor(.screen) : store.startMonitor(.screen) }
     }
 }
 
@@ -524,6 +522,8 @@ struct PTTButton: View {
     @Environment(\.theme) var t
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     var isDown: Bool
+    // PTT is held but the radio hasn't confirmed it's transmitting.
+    var waiting: Bool = false
     // TX frequency is outside the amateur band; the button is inert.
     var rxOnly: Bool = false
     // Microphone access denied; voice PTT can't key. RX ONLY wins if both.
@@ -534,7 +534,7 @@ struct PTTButton: View {
     private var scale: CGFloat { diameter / 168 }
     private var faceSize: CGFloat { diameter * 0.86 }
     private var inert: Bool { rxOnly || noMic }
-    private var onAir: Bool { isDown && !inert }
+    private var onAir: Bool { isDown && !waiting && !inert }
     // Idle is a tinted disc and ON AIR a solid red one. Separating them by fill
     // rather than hue keeps the states distinct in Night, where accent == red.
     private var solidFill: Color { inert ? t.fill : (onAir ? t.red : t.accentSoft) }
@@ -548,7 +548,7 @@ struct PTTButton: View {
     private var stateLabel: String {
         if rxOnly { return "RX ONLY" }
         if noMic { return "NO MIC" }
-        return onAir ? "ON AIR" : "HOLD"
+        return onAir ? "ON AIR" : isDown ? "WAIT" : "HOLD"
     }
     private var a11yLabel: String {
         if rxOnly { return "Push to talk unavailable: receive only" }
@@ -770,6 +770,7 @@ struct FreqReadout: View {
         switch state {
         case .tx:   return t.red
         case .rx:   return t.green
+        case .monitor: return t.amber
         case .idle: return t.label
         }
     }

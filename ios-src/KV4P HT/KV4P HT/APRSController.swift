@@ -442,18 +442,18 @@ class APRSController {
         return store.ble.bleState == .ready && myCallsign != nil
     }
 
-    // Firmware silently drops AX.25 frames unless TX_ALLOWED is set, which
-    // the controller only grants while the current TX frequency is in band.
-    private func canTransmit() -> Bool {
-        isReadyToTransmit() && store?.radio.isTxAllowed == true
+    // Whether a packet on the current channel would go out (nil frequency), or
+    // on a channel of its own.
+    private func canTransmit(on frequency: Float? = nil) -> Bool {
+        isReadyToTransmit() && store?.radio.ax25Route(simplexFrequency: frequency) != nil
     }
 
-    @discardableResult
+    // Returns false if nothing was sent: not ready, or the channel isn't legal.
     private func transmitPayload(_ payload: String, simplexFrequency: Float? = nil) -> Bool {
         guard let store, let me = myCallsign else { return false }
         let frame = AX25Frame(source: me, payload: Data(payload.utf8))
         let raw = frame.encodedWithoutFCS()
-        store.ble.sendAx25Frame(raw, simplexFrequency: simplexFrequency)
+        guard store.ble.sendAx25Frame(raw, simplexFrequency: simplexFrequency) else { return false }
         let info = parseAPRSPayload(frame.payload)
         let (kind, msgNum) = Self.frameIdentity(of: info)
         persistence.insertFrame(
@@ -476,7 +476,7 @@ class APRSController {
 
     private func sendAck(to: String, msgNum: String) {
         guard canTransmit() else { return }
-        transmitPayload(messagePayload(to: to, text: "ack" + msgNum, msgNum: nil))
+        _ = transmitPayload(messagePayload(to: to, text: "ack" + msgNum, msgNum: nil))
     }
 
     // Returns true if the message was sent.
@@ -523,6 +523,7 @@ class APRSController {
     // Retransmits unacked directed messages whose retry is due. A retry is only
     // consumed when actually sent — if BLE is down the message is left pending
     // and picked up on a later tick (or when reconnect kicks this directly).
+    // One per tick: firmware queues only two packets and drops the rest.
     func processDueRetries(now: Date = Date()) {
         guard canTransmit() else { return }
         for i in entries.indices {
@@ -530,12 +531,14 @@ class APRSController {
             guard e.isOutgoing, e.kind == .message, !e.wasAcknowledged,
                   let due = e.nextRetryAt, due <= now, let num = e.msgNum
             else { continue }
-            transmitPayload(messagePayload(to: e.toCallsign, text: e.text, msgNum: num))
+            guard transmitPayload(messagePayload(to: e.toCallsign, text: e.text, msgNum: num))
+            else { return }
             let s = Self.nextRetryState(retryCount: e.retryCount, now: now)
             entries[i].retryCount = s.retryCount
             entries[i].nextRetryAt = s.nextRetryAt
             persistence.updateEntryRetry(
                 id: e.id, retryCount: s.retryCount, nextRetryAt: s.nextRetryAt)
+            return
         }
     }
 
@@ -593,20 +596,19 @@ class APRSController {
         guard let store else { return .notReady }
         guard store.aprsBeaconConsented else { return .noConsent }
         guard isReadyToTransmit() else { return .notReady }
-        // A fixed beacon frequency is transmitted simplex on that frequency;
+        // A fixed beacon frequency goes out simplex on that frequency, even
+        // from a receive-only channel: the packet carries its own channel, so
+        // firmware tunes there for carrier sense and TX, then tunes back.
         // "Current" goes out on the current TX frequency.
         let beaconFreq = store.aprsBeaconFrequency == "Current" ? nil : Float(store.aprsBeaconFrequency)
-        guard beaconFreq.map({ store.radio.canTransmit(onFrequency: $0) }) ?? store.radio.isTxAllowed
-        else { return .outOfBand }
+        guard canTransmit(on: beaconFreq) else { return .outOfBand }
         guard let location = await store.locationManager.freshLocation(maxAge: Self.beaconFixMaxAge)
         else {
             return store.locationManager.location == nil
                 ? .noLocation(store.locationManager.access) : .staleLocation
         }
-        // Waiting for a fix can take seconds; re-check the link and band.
+        // Waiting for a fix can take seconds; the link may be gone.
         guard isReadyToTransmit() else { return .notReady }
-        guard beaconFreq.map({ store.radio.canTransmit(onFrequency: $0) }) ?? store.radio.isTxAllowed
-        else { return .outOfBand }
         var lat = location.coordinate.latitude
         var lon = location.coordinate.longitude
         if store.aprsPositionApprox {
@@ -616,28 +618,13 @@ class APRSController {
         let symbol = store.aprsSymbol.first ?? "["
         let payload = "=" + compressedPositionString(lat: lat, lon: lon, symbolCode: symbol)
 
+        guard transmitPayload(payload, simplexFrequency: beaconFreq) else { return .outOfBand }
         append(APRSEntry(
             fromCallsign: myCallsign?.display ?? "", toCallsign: KV4P_HT_VENDOR_TOCALL,
             kind: .position, text: "Position beacon",
             timestamp: Date(), lat: lat, lon: lon,
             symbolTable: "/", symbolCode: String(symbol), isOutgoing: true))
 
-        // The frame carries the beacon frequency, so firmware tunes there for
-        // carrier sense and TX and restores the channel afterwards; a frame
-        // held by CSMA can't leak onto whatever is tuned later (#57).
-        if let freq = beaconFreq, store.radio.isTxAllowed {
-            transmitPayload(payload, simplexFrequency: freq)
-        } else if let freq = beaconFreq {
-            // Current channel is out of band, so firmware would refuse the
-            // frame (no TX_ALLOWED). Retune so the controller grants it.
-            await store.withSimplexFrequency(freq) {
-                try? await Task.sleep(for: .milliseconds(500))
-                transmitPayload(payload, simplexFrequency: freq)
-                try? await Task.sleep(for: .seconds(4))
-            }
-        } else {
-            transmitPayload(payload)
-        }
         return .sent
     }
 
@@ -674,7 +661,7 @@ class APRSController {
             return
         }
         switch beaconGate.evaluate(trigger, interruptReception: store.aprsBeaconInterruptRx,
-                                   squelched: store.isSquelched) {
+                                   squelched: store.isSquelched, talking: store.voicePTTKeyed) {
         case .send:
             // The fix wait inside can outlast a backgrounding; don't send then.
             guard !isBackgrounded else { return }

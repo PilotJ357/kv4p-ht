@@ -155,6 +155,7 @@ struct RxBadge: View {
         switch state {
         case .idle: return t.label3
         case .rx:   return t.green
+        case .monitor: return t.amber
         case .tx:   return t.red
         }
     }

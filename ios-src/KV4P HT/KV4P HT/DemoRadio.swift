@@ -12,7 +12,6 @@ import CoreLocation
 /// Confined to the queue passed to init (BLEManager's bleQueue); callbacks
 /// fire on that queue.
 nonisolated final class DemoRadio: @unchecked Sendable {
-    static let deviceName = "KV4P BLE Demo"
     // Apple Park — App Review's likely location when the phone has no fix.
     static let defaultCenter = CLLocationCoordinate2D(latitude: 37.3349, longitude: -122.0090)
     // Base callsigns of the fictional stations emitNextPacket() plays back.
@@ -55,10 +54,10 @@ nonisolated final class DemoRadio: @unchecked Sendable {
 
     var hello: HelloFrame {
         HelloFrame(
-            firmwareVersion: 17, radioModuleFound: true,
+            firmwareVersion: MIN_FIRMWARE_VERSION, radioModuleFound: true,
             windowSize: UInt32(FlowControlGate.defaultWindow),
             rfModuleType: 0, minFreq: 134, maxFreq: 174,
-            features: 0x01,  // high/low power switch
+            features: FEATURE_HL_POWER,
             deviceState: currentState())
     }
 
@@ -134,8 +133,11 @@ nonisolated final class DemoRadio: @unchecked Sendable {
     private func currentState() -> DeviceStateFrame {
         let txAllowed = (desired.flags & HOST_STATE_TX_ALLOWED) != 0
         let pttRequested = (desired.flags & HOST_STATE_PTT_REQUESTED) != 0
-        let tx = txAllowed && (pttRequested || packetTxTicks > 0)
-        let open = !tx && (carrierPresent || desired.squelch == 0)
+        // Packets that carry their own channel don't need TX_ALLOWED; the
+        // controller has vetted every packet that gets here.
+        let tx = (txAllowed && pttRequested) || packetTxTicks > 0
+        let monitor = desired.flags & HOST_STATE_SQ_OPEN_OVERRIDE != 0
+        let open = !tx && (carrierPresent || monitor || desired.squelch == 0)
         var flags = desired.flags
         if tx { flags |= DEVICE_STATE_TX_ACTIVE }
         if !tx && !open { flags |= DEVICE_STATE_SQUELCHED }

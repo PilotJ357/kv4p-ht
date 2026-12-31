@@ -4,9 +4,17 @@ import Foundation
 // forgotten sticky PTT unkeys on its own instead of holding the carrier
 // (and the live mic) indefinitely. APRS/AX.25 bursts don't go through here.
 nonisolated enum TxTimeout {
-    // Seconds; 0 = off. Default 3 min.
-    static let options: [Int] = [60, 120, 180, 300, 600, 0]
+    // Seconds. Firmware cuts any transmission at 200 s, so there is no "off"
+    // and nothing longer than 3 min.
+    static let options: [Int] = [60, 120, 180]
     static let defaultSeconds = 180
+
+    /// Saved setting mapped to one still offered (older versions had 5 min,
+    /// 10 min and off).
+    static func supported(_ seconds: Int) -> Int {
+        options.contains(seconds) ? seconds : defaultSeconds
+    }
+
     // How long before the cut the warning shows.
     static let warningLead: TimeInterval = 10
 
@@ -17,7 +25,6 @@ nonisolated enum TxTimeout {
     }
 
     static func phase(elapsed: TimeInterval, limit: Int) -> Phase {
-        guard limit > 0 else { return .ok }
         let remaining = TimeInterval(limit) - elapsed
         if remaining <= 0 { return .expired }
         if remaining <= warningLead { return .warning(remaining: Int(remaining.rounded(.up))) }
@@ -25,6 +32,6 @@ nonisolated enum TxTimeout {
     }
 
     static func label(_ seconds: Int) -> String {
-        seconds == 0 ? "Off" : "\(seconds / 60) min"
+        "\(seconds / 60) min"
     }
 }

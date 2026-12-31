@@ -26,20 +26,21 @@ struct FreqNumpad: View {
     private var displayText: String {
         let padded = digits + String(repeating: "0", count: max(0, 3 - digits.count))
         let mhz = String(padded.prefix(3))
-        let khz = String(padded.dropFirst(3).prefix(3))
-        return "\(mhz).\(khz)"
+        // 100 Hz digit only once it's typed (145.0125).
+        return "\(mhz).\(padded.dropFirst(3))"
     }
 
     // Any frequency the module tunes (from HELLO) is fine to receive on; TX
     // is band-gated separately by the controller.
     private func commit() {
-        guard let f = Float(displayText) else { return }
+        // Untouched: SET just closes, it doesn't retune.
+        guard hasEdited, let f = Float(displayText) else { dismiss(); return }
         let lo = store.radio.minRadioFreq, hi = store.radio.maxRadioFreq
         guard f >= lo && f <= hi else {
             rangeError = String(format: "Out of range: %.3f–%.3f MHz", lo, hi)
             return
         }
-        store.sendRadioState(freq: f, ptt: false)
+        store.sendRadioState(freq: f)
         dismiss()
     }
 

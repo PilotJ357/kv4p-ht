@@ -101,12 +101,12 @@ struct ContentView: View {
             default:          break
             }
         }
-        .alert("Can't tune", isPresented: Binding(
-            get: { store.tuneNotice != nil },
-            set: { if !$0 { store.tuneNotice = nil } })) {
+        .alert(store.notice?.title ?? "", isPresented: Binding(
+            get: { store.notice != nil },
+            set: { if !$0 { store.notice = nil } })) {
             Button("OK", role: .cancel) {}
         } message: {
-            Text(store.tuneNotice ?? "")
+            Text(store.notice?.message ?? "")
         }
     }
 }

@@ -221,3 +221,12 @@ extension HelloFrame {
         minFreq.isFinite && maxFreq.isFinite && minFreq < maxFreq ? minFreq...maxFreq : nil
     }
 }
+
+extension Float {
+    /// MHz with three decimals, or four when it takes them (12.5 kHz channels
+    /// such as 145.0125). Four is also what the firmware tunes to.
+    nonisolated var mhzString: String {
+        let s = String(format: "%.4f", self)
+        return s.hasSuffix("0") ? String(s.dropLast()) : s
+    }
+}

@@ -144,12 +144,9 @@ actor AudioManager {
     // Jitter-buffer hysteresis:
     //
     // startThreshold: hold silence until ring buffer holds this many samples.
-    //   Why 1.5 s?  AirPods use A2DP (BR/EDR) on the same 2.4 GHz radio chip as
-    //   BLE NUS.  iOS time-divides the radio; A2DP gets priority, so BLE delivery
-    //   gaps can reach 500 ms–1 s+ during active A2DP bursts.  1.5 s absorbs these
-    //   gaps with margin.  Through speaker (no contention) startup latency is
-    //   bounded by the 37-38 frames needed to fill the buffer (~1.5 s at 25 fps),
-    //   not by the threshold itself.
+    //   AirPods share the phone's 2.4 GHz radio with BLE and get priority, so
+    //   received audio can arrive in bursts. Firmware 19 packs transmit audio
+    //   better but sends receive audio as before, so this is still needed.
     //
     // stopThreshold: if we're draining and the buffer falls below this value,
     //   re-arm the startup gate rather than playing silence indefinitely.
@@ -256,7 +253,6 @@ actor AudioManager {
 
             // Hysteresis gate:
             //   • Not started → silence until buffer >= startThreshold
-            //     (1.5 s, must exceed worst-case A2DP burst gap of ~1 s).
             //   • Started but buffer < stopThreshold → re-arm: discard stale
             //     audio, wait for startThreshold before playing again.
             if !st.pointee {

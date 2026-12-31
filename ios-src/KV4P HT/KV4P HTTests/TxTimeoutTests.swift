@@ -19,16 +19,11 @@ struct TxTimeoutTests {
         #expect(TxTimeout.phase(elapsed: 900, limit: 180) == .expired)
     }
 
-    @Test func offNeverExpires() {
-        #expect(TxTimeout.phase(elapsed: 100_000, limit: 0) == .ok)
-    }
-
     @Test func defaultIsAnOption() {
         #expect(TxTimeout.options.contains(TxTimeout.defaultSeconds))
     }
 
     @Test func labels() {
-        #expect(TxTimeout.label(0) == "Off")
         #expect(TxTimeout.label(180) == "3 min")
     }
 }
